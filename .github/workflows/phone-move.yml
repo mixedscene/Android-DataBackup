@@ -26,10 +26,28 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;25.2.9519653 cmake;3.22.1'
-      - name: Test transfer and build trial APK
+      - name: Test transfer
         working-directory: source
+        run: bash gradlew --console=plain --max-workers=2 ':app:testArm64-v8aFossDebugUnitTest' --tests 'com.xayah.databackup.move.MoveWireTest' 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+        shell: bash
+      - name: Build trial APK
+        working-directory: source
+        run: bash gradlew --console=plain --max-workers=2 ':app:assembleArm64-v8aFossDebug' 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+        shell: bash
+      - name: Annotate build errors
+        if: failure()
         run: |
-          bash gradlew --no-daemon --max-workers=2 ':app:testArm64-v8aFossDebugUnitTest' --tests 'com.xayah.databackup.move.MoveWireTest' ':app:assembleArm64-v8aFossDebug'
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re
+          log = Path(os.environ['RUNNER_TEMP']) / 'gradle.log'
+          if log.exists():
+              lines = log.read_text(errors='replace').splitlines()
+              errors = [s for s in lines if re.search(r'^e: |: error: |^ERROR: |MoveWireTest .*FAILED|^Execution failed for task|^> |^ +(?:java|org|javax)\..*(?:Exception|Error)', s)]
+              for line in errors[:8]:
+                  line = line.replace(os.environ['GITHUB_WORKSPACE'] + '/', '').replace('%', '%25')
+                  print('::error title=Gradle::' + line[:450])
+          PY
       - name: Verify APK signature and checksum
         run: |
           set -euo pipefail

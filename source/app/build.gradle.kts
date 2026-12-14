@@ -52,7 +52,7 @@ android {
         }
         create("foss") {
             dimension = "feature"
-            applicationIdSuffix = ".foss"
+            applicationIdSuffix = ".phonemove"
         }
         create("premium") {
             dimension = "feature"
@@ -105,6 +105,10 @@ fun generateSupportedLocales(): String {
 }
 
 dependencies {
+    implementation("androidx.documentfile:documentfile:1.0.1")
+    implementation("com.squareup.okhttp3:okhttp-tls:${libs.versions.okhttp.get()}")
+    implementation(libs.gson)
+    testImplementation(libs.junit)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.lifecycle.runtime.ktx)

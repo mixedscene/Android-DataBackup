@@ -77,8 +77,10 @@ object LogUtil {
 
     fun shareLog(context: Context, name: String) {
         val sharingLog = File(cacheDir, name)
-        val sharingUri =
-            getUriForFile(context, "com.xayah.core.provider.FileSharingProvider.${BuildConfigUtil.FLAVOR_feature.lowercase()}", sharingLog)
+        val flavor = BuildConfigUtil.FLAVOR_feature.lowercase()
+        val authority = if (flavor == "foss") "${context.packageName}.FileSharingProvider"
+            else "com.xayah.core.provider.FileSharingProvider.$flavor"
+        val sharingUri = getUriForFile(context, authority, sharingLog)
         val sharingIntent = Intent().apply {
             action = Intent.ACTION_SEND
             type = "*/*"

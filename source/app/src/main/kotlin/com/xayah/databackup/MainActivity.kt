@@ -1,6 +1,13 @@
 package com.xayah.databackup
 
 import android.os.Bundle
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import com.xayah.databackup.move.MoveActivity
+import com.xayah.core.model.OpType
+import com.xayah.core.model.Target
+import com.xayah.core.util.encodeURL
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.animation.ExperimentalAnimationApi
@@ -75,7 +82,15 @@ class MainActivity : AppCompatActivity() {
                         startDestination = MainRoutes.Dashboard.route,
                     ) {
                         composable(MainRoutes.Dashboard.route) {
-                            PageDashboard()
+                            val move = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                                val dir = result.data?.getStringExtra(MoveActivity.RESTORE_DIR)
+                                if (result.resultCode == RESULT_OK && dir != null) {
+                                    navController.navigate(MainRoutes.List.getRoute(
+                                        target = Target.Apps, opType = OpType.RESTORE, backupDir = dir.encodeURL()
+                                    ))
+                                }
+                            }
+                            PageDashboard { move.launch(Intent(this@MainActivity, MoveActivity::class.java)) }
                         }
                         composable(MainRoutes.Cloud.route) {
                             PageCloud()

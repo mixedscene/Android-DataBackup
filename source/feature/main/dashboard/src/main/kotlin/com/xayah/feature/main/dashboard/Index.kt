@@ -55,7 +55,7 @@ import kotlinx.coroutines.launch
 @ExperimentalAnimationApi
 @ExperimentalMaterial3Api
 @Composable
-fun PageDashboard() {
+fun PageDashboard(onPhoneMove: () -> Unit) {
     val context = LocalContext.current
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val viewModel = hiltViewModel<IndexViewModel>()
@@ -137,6 +137,11 @@ fun PageDashboard() {
             }
 
             Section(title = stringResource(id = R.string.quick_actions)) {
+                androidx.compose.material3.Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !nullBackupDir,
+                    onClick = onPhoneMove
+                ) { Text("手机搬家 · Wi-Fi 直传应用备份") }
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(SizeTokens.Level8),

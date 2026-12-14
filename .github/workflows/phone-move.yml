@@ -28,7 +28,15 @@ jobs:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;25.2.9519653 cmake;3.22.1'
       - name: Test transfer
         working-directory: source
-        run: bash gradlew --console=plain --max-workers=2 ':app:testArm64-v8aFossDebugUnitTest' --tests 'com.xayah.databackup.move.MoveWireTest' 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+        run: |
+          args=(--console=plain --max-workers=2 ':app:testArm64-v8aFossDebugUnitTest' --tests 'com.xayah.databackup.move.MoveWireTest')
+          log="$RUNNER_TEMP/gradle.log"
+          if ! bash gradlew "${args[@]}" 2>&1 | tee "$log"; then
+            grep -Eq 'Could not (GET|HEAD).*https://|Received status code (429|50[0234])|Read timed out|Connection timed out' "$log" || exit 1
+            grep -Eq 'MoveWireTest .*FAILED|^e: ' "$log" && exit 1
+            sleep 10
+            bash gradlew "${args[@]}" 2>&1 | tee "$log"
+          fi
         shell: bash
       - name: Build trial APK
         working-directory: source
@@ -43,7 +51,7 @@ jobs:
           log = Path(os.environ['RUNNER_TEMP']) / 'gradle.log'
           if log.exists():
               lines = log.read_text(errors='replace').splitlines()
-              errors = [s for s in lines if re.search(r'^e: |: error: |^ERROR: |MoveWireTest .*FAILED|^ +(?:java|org|javax)\..*(?:Exception|Error)', s)]
+              errors = [s for s in lines if re.search(r'^e: |: error: |^ERROR: |MoveWireTest .*FAILED|^ +(?:java|org|javax)\..*(?:Exception|Error)|Could not (GET|HEAD)|Received status code|timed out', s)]
               why = next((i for i, s in enumerate(lines) if s.startswith('* What went wrong:')), None)
               details = lines[why+1:why+8] if why is not None else lines[-12:]
               for line in list(dict.fromkeys(errors[:6] + details))[:9]:

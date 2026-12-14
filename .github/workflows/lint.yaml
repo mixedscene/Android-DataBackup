@@ -40,7 +40,12 @@ jobs:
       - name: Setup gradlew
         run: chmod +x gradlew
 
-      - name: Run lint
+      - name: Run lint (trial tests run in PhoneMove APK)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/phone-move'
+        run: ./gradlew lint
+
+      - name: Run lint and tests
+        if: github.event_name != 'push' || github.ref != 'refs/heads/phone-move'
         run: ./gradlew lint test
 
       - name: Upload lint reports

@@ -123,6 +123,7 @@ class MoveActivity : ComponentActivity() {
 
     private var selection = emptyList<Export>()
     private fun pick(send: Boolean) {
+        received = 0
         busy = true; sending = send; status = "请选择首页配置的 DataBackup 目录"
         job = lifecycleScope.launch {
             val path = withContext(Dispatchers.IO) { localBackupSaveDir() }
@@ -190,9 +191,9 @@ class MoveActivity : ComponentActivity() {
                             val apps = if (send) entries.values.map { it.snapshot } else MoveWire.header(input)
                             val total = apps.sumOf { it.bytes }
                             if (!send) {
-                                storage.checkSpace(apps)
+                                storage.checkTarget(apps)
                                 confirm("接收 ${apps.size} 个备份（${size(total)}）？\n" + apps.joinToString("\n") {
-                                    "${it.pkg} · ${if (it.parts.size > 1) "安装包和数据" else "仅安装包"}"
+                                    "${it.label} (${it.pkg}) · ${if (it.parts.size > 1) "安装包和数据" else "仅安装包"}"
                                 })
                                 MoveWire.ack(out)
                             }
@@ -217,11 +218,12 @@ class MoveActivity : ComponentActivity() {
                                 storage.open(entries.getValue(app.pkg).files.getValue(part.name))
                             }, tick) else {
                                 for (app in apps) {
-                                    storage.receive(app, input, tick)
+                                    storage.receive(app, input, out, tick)
+                                    if (app === apps.last()) active.markFinished()
                                     withContext(Dispatchers.Main) { received++ }
-                                    MoveWire.ack(out)
                                 }
                             }
+                            active.markFinished()
                         }
                     }
                 }

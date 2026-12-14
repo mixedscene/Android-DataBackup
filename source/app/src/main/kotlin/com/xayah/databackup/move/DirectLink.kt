@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.*
 import android.net.wifi.p2p.*
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import java.io.Closeable
@@ -23,6 +24,8 @@ internal class DirectLink(
     private val fail: (String) -> Unit
 ) : Closeable {
     @Volatile private var closed = false
+    @Volatile private var finished = false
+    fun markFinished() { finished = true }
     private val manager = checkNotNull(context.getSystemService(WifiP2pManager::class.java)) { "不支持 Wi-Fi Direct" }
     private val channel = checkNotNull(manager.initialize(context, Looper.getMainLooper()) {
         if (!closed) fail("Wi-Fi Direct 已关闭")
@@ -31,12 +34,16 @@ internal class DirectLink(
     private var started = false
     private var registered = false
     private var ownsGroup = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val negotiationTimeout = Runnable {
+        if (!closed && joining && !started) fail("直连邀请已超时，请重新连接")
+    }
     @Volatile private var listener: ServerSocket? = null
     @Volatile private var socket: Socket? = null
 
     private val events = object : BroadcastReceiver() {
         override fun onReceive(c: Context, intent: Intent) {
-            if (closed || started) return
+            if (closed) return
             when (intent.action) {
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> if (sending && !joining) {
                     manager.requestPeers(channel) { if (!closed && !joining) peers(it.deviceList.toList()) }
@@ -47,9 +54,15 @@ internal class DirectLink(
     }
 
     private fun inspect() {
-        if (!joining || started || closed) return
+        if (!joining || closed) return
+        val wasConnected = started
         manager.requestConnectionInfo(channel) { info ->
+            if (!closed && !finished && wasConnected && !info.groupFormed) {
+                fail("Wi-Fi 直连已断开，请重新连接")
+                return@requestConnectionInfo
+            }
             if (!closed && !started && info.groupFormed && info.groupOwnerAddress != null) {
+                handler.removeCallbacks(negotiationTimeout)
                 started = true
                 ownsGroup = true
                 if (info.isGroupOwner == sending) fail("请断开已有直连，并先在新机创建连接")
@@ -78,6 +91,7 @@ internal class DirectLink(
             else if (sending) discover()
             else {
                 joining = true
+                handler.postDelayed(negotiationTimeout, 60000L)
                 manager.createGroup(channel, action { ownsGroup = true; inspect() })
             }
         }
@@ -92,6 +106,7 @@ internal class DirectLink(
     fun join(device: WifiP2pDevice) {
         if (closed || joining) return
         joining = true
+        handler.postDelayed(negotiationTimeout, 60000L)
         val config = WifiP2pConfig().apply {
             deviceAddress = device.deviceAddress
             groupOwnerIntent = 0
@@ -125,6 +140,7 @@ internal class DirectLink(
     override fun close() {
         if (closed) return
         closed = true
+        handler.removeCallbacks(negotiationTimeout)
         runCatching { listener?.close() }
         runCatching { socket?.close() }
         if (registered) context.unregisterReceiver(events)

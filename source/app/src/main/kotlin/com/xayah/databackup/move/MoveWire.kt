@@ -15,19 +15,27 @@ internal data class Part(val name: String, val size: Long) {
     }
 }
 
-internal data class Snapshot(val pkg: String, val version: Long, val parts: List<Part>) {
+internal data class Snapshot(
+    val pkg: String, val version: Long, val parts: List<Part>,
+    val label: String = pkg, val versionName: String = version.toString()
+) {
     init {
         require(pkg.length <= 220 && pkg.matches(Regex("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+")))
         require(version >= 0 && parts.size in 1..6 && parts.distinctBy { it.name }.size == parts.size)
         require(parts.map { it.name.substringAfter('.') }.distinct().size == 1)
         require(parts.any { it.name.startsWith("apk.") }) { "备份不含安装包" }
+        require(label.length <= 256 && versionName.length <= 128)
     }
     val bytes get() = parts.sumOf { it.size }
 }
 
 internal object MoveWire {
-    private const val MAGIC = 0x504d0001
+    private const val MAGIC = 0x504d0002
     private const val ACK = 0x41
+    private const val CHECK_COPY = 0x43
+    private const val SEND = 0x53
+    private const val REUSE = 0x52
+    private const val HASHING = 0x48
 
     // No public CA is involved. Both people must compare the same pair of ephemeral
     // TLS identities before either side discloses a manifest or accepts any data.
@@ -70,6 +78,8 @@ internal object MoveWire {
         for (app in apps) {
             out.writeUTF(app.pkg)
             out.writeLong(app.version)
+            out.writeUTF(app.label)
+            out.writeUTF(app.versionName)
             out.writeInt(app.parts.size)
             for (part in app.parts) {
                 out.writeUTF(part.name)
@@ -86,9 +96,11 @@ internal object MoveWire {
         return List(count) {
             val name = input.readUTF()
             val version = input.readLong()
+            val label = input.readUTF()
+            val versionName = input.readUTF()
             val n = input.readInt()
             require(n in 1..6)
-            Snapshot(name, version, List(n) { Part(input.readUTF(), input.readLong()) })
+            Snapshot(name, version, List(n) { Part(input.readUTF(), input.readLong()) }, label, versionName)
         }.also { require(it.distinctBy { app -> app.pkg }.size == count) }
     }
 
@@ -110,11 +122,65 @@ internal object MoveWire {
         return digest.digest()
     }
 
+    private fun fingerprint(app: Snapshot, open: (Part) -> InputStream, tick: (Long) -> Unit): ByteArray {
+        val fingerprint = MessageDigest.getInstance("SHA-256")
+        val sink = object : OutputStream() {
+            override fun write(b: Int) = Unit
+            override fun write(b: ByteArray, off: Int, len: Int) = Unit
+        }
+        for (part in app.parts) {
+            fingerprint.update(part.name.toByteArray())
+            open(part).use { src ->
+                fingerprint.update(copy(src, sink, part.size, tick))
+                check(src.read() == -1) { "备份发生变化" }
+            }
+        }
+        return fingerprint.digest()
+    }
+
+    fun requestDigest(input: DataInputStream, out: DataOutputStream): String {
+        out.writeByte(CHECK_COPY)
+        out.flush()
+        var state = input.readUnsignedByte()
+        while (state == HASHING) state = input.readUnsignedByte()
+        check(state == ACK) { "备份摘要响应异常" }
+        val bytes = ByteArray(32)
+        input.readFully(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun requestPartTransfer(out: DataOutputStream, reuse: Boolean) {
+        out.writeByte(if (reuse) REUSE else SEND)
+        out.flush()
+    }
+
     fun send(input: DataInputStream, out: DataOutputStream, apps: List<Snapshot>,
              open: (Snapshot, Part) -> InputStream, tick: (Long) -> Unit) {
         header(out, apps)
         awaitAck(input)
         for (app in apps) {
+            var command = input.readUnsignedByte()
+            if (command == CHECK_COPY) {
+                var last = System.nanoTime()
+                val digest = fingerprint(app, { open(app, it) }) {
+                    tick(0)
+                    val now = System.nanoTime()
+                    if (now - last >= 15000000000L) {
+                        out.writeByte(HASHING)
+                        out.flush()
+                        last = now
+                    }
+                }
+                out.writeByte(ACK)
+                out.write(digest)
+                out.flush()
+                command = input.readUnsignedByte()
+                if (command == REUSE) {
+                    tick(app.bytes)
+                    continue
+                }
+            }
+            check(command == SEND) { "未知的备份接收状态" }
             for (part in app.parts) {
                 open(app, part).use { src ->
                     val digest = copy(src, out, part.size, tick)
@@ -127,10 +193,11 @@ internal object MoveWire {
         }
     }
 
-    fun receivePart(input: DataInputStream, output: OutputStream, part: Part, tick: (Long) -> Unit) {
+    fun receivePart(input: DataInputStream, output: OutputStream, part: Part, tick: (Long) -> Unit): ByteArray {
         val actual = copy(input, output, part.size, tick)
         val expected = ByteArray(32)
         input.readFully(expected)
         check(MessageDigest.isEqual(actual, expected)) { "备份校验失败" }
+        return actual
     }
 }

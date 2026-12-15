@@ -77,8 +77,8 @@ class MoveActivity : ComponentActivity() {
 
     private enum class Phase { Role, Pairing, Select, Running, Result }
 
-    @Inject lateinit var engine: MoveEngine
-    @Inject lateinit var prefs: MovePrefs
+    @Inject internal lateinit var engine: MoveEngine
+    @Inject internal lateinit var prefs: MovePrefs
     private val staging by lazy { MoveStaging(this) }
 
     private var link: MoveLink? = null

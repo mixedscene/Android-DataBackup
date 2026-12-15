@@ -105,8 +105,8 @@ fun generateSupportedLocales(): String {
 }
 
 dependencies {
-    implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("com.squareup.okhttp3:okhttp-tls:${libs.versions.okhttp.get()}")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation(libs.gson)
     testImplementation(libs.junit)
     implementation(libs.androidx.core.ktx)
@@ -124,6 +124,7 @@ dependencies {
     implementation(project(":core:work"))
     compileOnly(project(":core:hiddenapi"))
     implementation(project(":core:rootservice"))
+    implementation(project(":core:service"))
 
     // Feature
     implementation(project(":feature:crash"))

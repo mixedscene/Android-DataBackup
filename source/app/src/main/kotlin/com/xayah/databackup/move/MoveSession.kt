@@ -1,0 +1,441 @@
+package com.xayah.databackup.move
+
+import com.xayah.core.model.database.PackageEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.RandomAccessFile
+import java.net.InetAddress
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLSocket
+import okhttp3.tls.HeldCertificate
+
+internal interface MoveSink {
+    fun status(text: String)
+    fun progress(done: Int, total: Int, bytes: Long, speed: Long)
+    fun result(packageName: String, ok: Boolean, text: String)
+}
+
+internal class MoveChannel(private val tls: SSLSocket) {
+    val out = DataOutputStream(tls.outputStream.buffered(MOVE_BUFFER))
+    val input = DataInputStream(tls.inputStream.buffered(MOVE_BUFFER))
+    val line = MoveLine(input)
+    private val writeLock = Mutex()
+
+    suspend fun send(text: String) = writeLock.withLock { out.line(text) }
+
+    suspend fun app(app: MoveApp) = writeLock.withLock { out.writeApp(app) }
+
+    fun timeout(millis: Int) {
+        tls.soTimeout = millis
+    }
+
+    fun close() = tls.close()
+}
+
+private const val CONTROL_TIMEOUT = 30 * 60_000
+
+private data class RangeTask(val part: MovePart, val offset: Long, val length: Long)
+
+/** Old phone: opens the session, then packs and serves one app at a time. */
+internal class MoveSender(
+    private val engine: MoveEngine,
+    private val staging: MoveStaging,
+    private val prefs: MovePrefs,
+    private val link: MoveLink,
+    private val token: String,
+    private val channels: Int,
+    private val sink: MoveSink,
+    private val confirm: suspend (String) -> Unit,
+) {
+    private data class Served(val app: MoveApp, val dir: File)
+
+    private var sockets: List<Socket> = emptyList()
+    private var control: MoveChannel? = null
+    private var data: List<MoveChannel> = emptyList()
+
+    @Volatile private var served: Served? = null
+    @Volatile private var running = false
+
+    suspend fun connect(address: InetAddress) = withContext(Dispatchers.IO) {
+        try {
+            prefs.pin()
+            val opened = link.openSockets(channels + 1, address)
+            sockets = opened
+            val identity = MoveWire.identity()
+            val controlTls = MoveWire.connect(opened[0], server = false, identity = identity)
+            check(MoveWire.channel(controlTls, MOVE_CONTROL)) { "控制通道类型不符" }
+            val controlChannel = MoveChannel(controlTls)
+            control = controlChannel
+            data = opened.drop(1).map { socket ->
+                val tls = MoveWire.connect(socket, server = false, identity = identity)
+                check(MoveWire.channel(tls, MOVE_DATA)) { "数据通道类型不符" }
+                MoveChannel(tls)
+            }
+            confirm(MoveWire.code(controlTls))
+            controlChannel.timeout(CONTROL_TIMEOUT)
+            controlChannel.send("HELLO $MOVE_VERSION $token $channels")
+            val hello = controlChannel.line.fields()
+            check(hello.isNotEmpty() && hello[0] == "READY") {
+                "新手机拒绝连接：${decodeText(hello.getOrElse(1) { "" })}"
+            }
+        } catch (e: Exception) {
+            close()
+            prefs.restore()
+            throw e
+        }
+    }
+
+    suspend fun send(apps: List<PackageEntity>, keepData: Boolean) = withContext(Dispatchers.IO) {
+        coroutineScope {
+            val controlChannel = checkNotNull(control) { "尚未连接" }
+            val names = apps.map { it.packageName }
+            val servedBytes = AtomicLong(0)
+            val finished = AtomicInteger(0)
+            val total = apps.size
+            running = true
+            var packer: kotlinx.coroutines.Job? = null
+            val workers = data.map { channel -> async(Dispatchers.IO) { serve(channel, servedBytes) } }
+            try {
+                controlChannel.send("START $total")
+                val start = controlChannel.line.fields()
+                check(start.isNotEmpty() && start[0] == "GO") { "新手机未就绪" }
+
+                val packed = Channel<MoveApp>(1)
+                packer = launch(Dispatchers.IO) {
+                    apps.forEachIndexed { index, entity ->
+                        val dir = staging.dir(index, entity.packageName)
+                        if (staging.free() < engine.needOnOldPhone(entity)) {
+                            controlChannel.send("SKIPPED $index ${entity.packageName} ${encodeText("旧手机空间不足")}")
+                            sink.result(entity.packageName, false, "旧机空间不足，已跳过")
+                            finished.incrementAndGet()
+                        } else {
+                            val packedApp = runCatching { engine.pack(entity, index, keepData, dir) }
+                            if (packedApp.isSuccess) {
+                                packed.send(packedApp.getOrThrow())
+                            } else {
+                                val reason = packedApp.exceptionOrNull()?.message ?: "打包失败"
+                                dir.deleteRecursively()
+                                controlChannel.send("SKIPPED $index ${entity.packageName} ${encodeText(reason)}")
+                                sink.result(entity.packageName, false, reason)
+                                finished.incrementAndGet()
+                            }
+                        }
+                    }
+                    packed.close()
+                }
+                val ticker = launch {
+                    var last = System.currentTimeMillis()
+                    var lastBytes = 0L
+                    var speed = 0L
+                    while (running) {
+                        delay(500)
+                        val now = System.currentTimeMillis()
+                        val current = servedBytes.get()
+                        if (now > last) speed = (current - lastBytes) * 1000 / (now - last)
+                        last = now
+                        lastBytes = current
+                        sink.progress(finished.get(), total, current, speed)
+                    }
+                }
+
+                var pending = 0
+                for (app in packed) {
+                    served = Served(app, staging.dir(app.index, app.pkg))
+                    controlChannel.app(app)
+                    pending++
+                    sink.status("正在传输 ${app.pkg}")
+                    while (true) {
+                        val fields = controlChannel.line.fields()
+                        require(fields.size >= 2) { "控制消息异常" }
+                        when (fields[0]) {
+                            "ACK" -> if (fields[1].toInt() == app.index) break
+                            "SKIP" -> if (fields[1].toInt() == app.index) {
+                                pending--
+                                finished.incrementAndGet()
+                                sink.result(app.pkg, false, decodeText(fields.getOrElse(2) { "" }))
+                                break
+                            }
+                            "RESULT" -> {
+                                pending--
+                                finished.incrementAndGet()
+                                sink.result(names.getOrElse(fields[1].toInt()) { app.pkg }, fields[2] == "ok", decodeText(fields.getOrElse(3) { "" }))
+                            }
+                            else -> error("未知控制消息：${fields[0]}")
+                        }
+                    }
+                    served = null
+                    staging.dir(app.index, app.pkg).deleteRecursively()
+                }
+
+                controlChannel.timeout(120_000)
+                val deadline = System.currentTimeMillis() + 20 * 60_000L
+                while (pending > 0 && System.currentTimeMillis() < deadline) {
+                    val fields = try {
+                        controlChannel.line.fields()
+                    } catch (_: SocketTimeoutException) {
+                        continue
+                    } catch (_: Exception) {
+                        break
+                    }
+                    if (fields.size >= 3 && fields[0] == "RESULT") {
+                        pending--
+                        finished.incrementAndGet()
+                        sink.result(names.getOrElse(fields[1].toInt()) { "" }, fields[2] == "ok", decodeText(fields.getOrElse(3) { "" }))
+                    }
+                }
+                if (pending > 0) sink.status("有 $pending 个应用未收到新手机的安装结果")
+                controlChannel.send("FIN")
+                runCatching {
+                    while (controlChannel.line.read() != "BYE") Unit
+                }
+                running = false
+                ticker.cancel()
+            } finally {
+                running = false
+                close()
+                withContext(NonCancellable) {
+                    val settled = withTimeoutOrNull(120_000) {
+                        runCatching { packer?.cancelAndJoin() }
+                        runCatching { workers.awaitAll() }
+                        true
+                    } ?: false
+                    prefs.restore()
+                    if (settled) staging.clear()
+                }
+            }
+        }
+    }
+
+    private fun serve(channel: MoveChannel, servedBytes: AtomicLong) {
+        try {
+            while (running) {
+                val fields = channel.line.fields()
+                if (fields[0].isEmpty()) break
+                val current = served
+                val index = fields.getOrNull(1)?.toIntOrNull()
+                val part = fields.getOrNull(2).orEmpty()
+                val offset = fields.getOrNull(3)?.toLongOrNull()
+                val length = fields.getOrNull(4)?.toLongOrNull()
+                val file = current?.let { File(it.dir, part) }
+                if (fields.size != 5 || fields[0] != "GET" || current == null || index != current.app.index ||
+                    offset == null || length == null || offset < 0 || length !in 1..MOVE_RANGE ||
+                    file == null || !file.isFile || offset > file.length() - length ||
+                    current.app.parts.none { it.name == part }
+                ) {
+                    channel.out.line("ERR ${encodeText("请求无效")}")
+                    continue
+                }
+                MoveWire.sendRange(channel.out, file, offset, length)
+                servedBytes.addAndGet(length)
+            }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { channel.close() }
+        }
+    }
+
+    fun close() {
+        running = false
+        served = null
+        sockets.forEach { runCatching { it.close() } }
+        data.forEach { runCatching { it.close() } }
+        runCatching { control?.close() }
+        control = null
+        data = emptyList()
+        sockets = emptyList()
+    }
+}
+
+/** New phone: pulls each app over parallel channels, installs it, then deletes the archives. */
+internal class MoveReceiver(
+    private val engine: MoveEngine,
+    private val staging: MoveStaging,
+    private val prefs: MovePrefs,
+    private val link: MoveLink,
+    private val token: String,
+    private val channels: Int,
+    private val sink: MoveSink,
+    private val confirm: suspend (String) -> Unit,
+    private val onStarted: () -> Unit,
+) {
+    suspend fun run(address: InetAddress) = withContext(Dispatchers.IO) {
+        coroutineScope {
+            var sockets: List<Socket> = emptyList()
+            var installer: kotlinx.coroutines.Job? = null
+            var ticker: kotlinx.coroutines.Job? = null
+            var running = true
+            val done = AtomicInteger(0)
+            var total = 0
+            try {
+                prefs.pin()
+                sockets = link.openSockets(channels + 1, address)
+                val identity = MoveWire.identity()
+                val controlTls = MoveWire.connect(sockets[0], server = true, identity = identity)
+                check(MoveWire.channel(controlTls, MOVE_CONTROL)) { "控制通道类型不符" }
+                val control = MoveChannel(controlTls)
+                val data = sockets.drop(1).map { socket ->
+                    val tls = MoveWire.connect(socket, server = true, identity = identity)
+                    check(MoveWire.channel(tls, MOVE_DATA)) { "数据通道类型不符" }
+                    MoveChannel(tls)
+                }
+                confirm(MoveWire.code(controlTls))
+
+                val hello = control.line.fields()
+                check(hello.size == 4 && hello[0] == "HELLO" && hello[1].toInt() == MOVE_VERSION) { "两台手机版本不一致" }
+                if (hello[2] != token) {
+                    control.send("DENY ${encodeText("配对令牌不一致，请重新扫码")}")
+                    error("配对令牌不一致，请重新扫码")
+                }
+                check(hello[3].toInt() == channels) { "数据通道数量不一致" }
+                control.send("READY")
+                control.timeout(CONTROL_TIMEOUT)
+
+                val start = control.line.fields()
+                check(start.size == 2 && start[0] == "START") { "未收到开始指令" }
+                total = start[1].toInt()
+                check(total in 1..2000) { "应用数量异常" }
+                control.send("GO")
+                onStarted()
+                sink.status("等待旧手机传输，共 $total 个应用")
+
+                val received = AtomicLong(0)
+                val installQueue = Channel<MoveApp>(1)
+                installer = launch(Dispatchers.IO) {
+                    for (app in installQueue) {
+                        val dir = staging.dir(app.index, app.pkg)
+                        val installed = runCatching { engine.install(app, dir) }
+                        val text = installed.getOrElse { it.message ?: "安装失败" }
+                        if (installed.isSuccess) dir.deleteRecursively()
+                        control.send("RESULT ${app.index} ${if (installed.isSuccess) "ok" else "fail"} ${encodeText(text)}")
+                        sink.result(app.pkg, installed.isSuccess, text)
+                        done.incrementAndGet()
+                    }
+                }
+                ticker = launch {
+                    var last = System.currentTimeMillis()
+                    var lastBytes = 0L
+                    var speed = 0L
+                    while (running) {
+                        delay(500)
+                        val now = System.currentTimeMillis()
+                        val current = received.get()
+                        if (now > last) speed = (current - lastBytes) * 1000 / (now - last)
+                        last = now
+                        lastBytes = current
+                        sink.progress(done.get(), total, current, speed)
+                    }
+                }
+
+                var finished = false
+                while (!finished) {
+                    val head = control.line.fields()
+                    when (head[0]) {
+                        "APP" -> {
+                            val app = control.line.readApp(head)
+                            val dir = staging.dir(app.index, app.pkg)
+                            if (staging.free() < engine.needOnNewPhone(app)) {
+                                control.send("SKIP ${app.index} ${encodeText("新手机空间不足")}")
+                                sink.result(app.pkg, false, "新机空间不足，已跳过")
+                                done.incrementAndGet()
+                            } else {
+                                dir.mkdirs()
+                                val written = app.parts.associate { it.name to AtomicLong(0) }
+                                val tasks = Channel<RangeTask>(Channel.UNLIMITED)
+                                app.parts.forEach { part ->
+                                    RandomAccessFile(File(dir, part.name), "rw").use { it.setLength(part.size) }
+                                    var offset = 0L
+                                    while (offset < part.size) {
+                                        val length = minOf(MOVE_RANGE, part.size - offset)
+                                        tasks.trySend(RangeTask(part, offset, length))
+                                        offset += length
+                                    }
+                                }
+                                tasks.close()
+                                data.map { channel ->
+                                    async(Dispatchers.IO) { pull(channel, tasks, app, dir, received, written) }
+                                }.awaitAll()
+                                check(written.all { (name, count) -> count.get() == app.parts.first { it.name == name }.size }) {
+                                    "分片不完整"
+                                }
+                                installQueue.send(app)
+                                control.send("ACK ${app.index}")
+                                sink.status("已接收 ${app.pkg}，正在安装")
+                            }
+                        }
+                        "SKIPPED" -> {
+                            sink.result(head[2], false, decodeText(head.getOrElse(3) { "" }))
+                            done.incrementAndGet()
+                        }
+                        "FIN" -> finished = true
+                        else -> error("未知控制消息：${head[0]}")
+                    }
+                }
+                installQueue.close()
+                installer?.join()
+                running = false
+                ticker?.cancel()
+                control.send("BYE")
+            } finally {
+                running = false
+                ticker?.cancel()
+                installer?.cancel()
+                sockets.forEach { runCatching { it.close() } }
+                withContext(NonCancellable) {
+                    val settled = withTimeoutOrNull(180_000) {
+                        runCatching { installer?.join() }
+                        true
+                    } ?: false
+                    prefs.restore()
+                    if (settled) staging.clear()
+                }
+            }
+        }
+    }
+
+    private fun pull(
+        channel: MoveChannel,
+        tasks: ReceiveChannel<RangeTask>,
+        app: MoveApp,
+        dir: File,
+        received: AtomicLong,
+        written: Map<String, AtomicLong>,
+    ) {
+        for (task in tasks) {
+            var attempt = 0
+            while (true) {
+                channel.out.line("GET ${app.index} ${task.part.name} ${task.offset} ${task.length}")
+                val head = channel.line.fields()
+                if (head[0] == "ERR") throw IllegalStateException("对方无法提供分片：${decodeText(head.getOrElse(1) { "" })}")
+                check(head.size == 2 && head[0] == "OK" && head[1].toLong() == task.length) { "范围响应异常" }
+                var counted = 0L
+                val verified = RandomAccessFile(File(dir, task.part.name), "rw").use { target ->
+                    MoveWire.receiveRange(channel.input, target, task.offset, task.length) { counted += it }
+                }
+                if (verified) {
+                    received.addAndGet(counted)
+                    written.getValue(task.part.name).addAndGet(task.length)
+                    break
+                }
+                if (++attempt >= 3) throw IllegalStateException("分片校验失败")
+            }
+        }
+    }
+}

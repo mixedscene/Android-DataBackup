@@ -3,248 +3,432 @@ package com.xayah.databackup.move
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
-import android.net.wifi.p2p.WifiP2pDevice
 import android.os.Build
 import android.os.Bundle
-import android.provider.DocumentsContract
+import android.provider.Settings
 import android.text.format.Formatter
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
-import com.xayah.core.data.repository.PackageRepository
-import com.xayah.core.util.localBackupSaveDir
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import com.xayah.core.model.database.PackageEntity
+import com.xayah.core.util.command.BaseUtil
+import com.xayah.databackup.SplashActivity
 import dagger.hilt.android.AndroidEntryPoint
-import kotlinx.coroutines.*
-import java.io.DataInputStream
-import java.io.DataOutputStream
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import java.io.EOFException
+import java.net.ConnectException
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import javax.inject.Inject
 
 @AndroidEntryPoint
 class MoveActivity : ComponentActivity() {
-    companion object { const val RESTORE_DIR = "restore_directory" }
-    @Inject lateinit var repo: PackageRepository
-    private var link: DirectLink? = null
+    private companion object {
+        const val CHANNELS = 4
+    }
+
+    private enum class Phase { Role, Pairing, Select, Running, Result }
+
+    @Inject lateinit var engine: MoveEngine
+    @Inject lateinit var prefs: MovePrefs
+    private val staging by lazy { MoveStaging(this) }
+
+    private var link: MoveLink? = null
+    private var sender: MoveSender? = null
     private var job: Job? = null
-    private lateinit var store: MoveStore
-    private var sending = false
-    private var busy by mutableStateOf(false)
-    private var status by mutableStateOf("旧机先在首页备份应用（包含安装包和数据）。两机均需开启 Wi-Fi 和定位，选择内部存储中的备份目录。")
-    private var exports by mutableStateOf(emptyList<Export>())
-    private val chosen = mutableStateListOf<String>()
-    private var devices by mutableStateOf(emptyList<WifiP2pDevice>())
-    private var discovering by mutableStateOf(false)
-    private var received by mutableIntStateOf(0)
-    private var progress by mutableFloatStateOf(0f)
-    private var prompt by mutableStateOf<String?>(null)
     private var approval: CompletableDeferred<Unit>? = null
+    private var token = ""
 
-    private val folder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null && busy) load(uri) else stop("请重新选择目录")
-    }
-    private val permission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        if (allowed()) startDirect() else stop("未获得附近设备或定位权限")
+    private var isOld by mutableStateOf(false)
+    private var phase by mutableStateOf(Phase.Role)
+    private var status by mutableStateOf("两台手机都需已 Root 并安装同一版本。")
+    private var prompt by mutableStateOf<String?>(null)
+    private var qr by mutableStateOf<Bitmap?>(null)
+    private var apps by mutableStateOf(emptyList<PackageEntity>())
+    private val selected = mutableStateListOf<String>()
+    private var keepData by mutableStateOf(true)
+    private var results by mutableStateOf(emptyList<Triple<String, Boolean, String>>())
+    private var done by mutableIntStateOf(0)
+    private var total by mutableIntStateOf(0)
+    private var bytes by mutableLongStateOf(0L)
+    private var speed by mutableLongStateOf(0L)
+
+    private val sink = object : MoveSink {
+        override fun status(text: String) = runOnUiThread { this@MoveActivity.status = text }
+
+        override fun progress(done: Int, total: Int, bytes: Long, speed: Long) = runOnUiThread {
+            this@MoveActivity.done = done
+            this@MoveActivity.total = total
+            this@MoveActivity.bytes = bytes
+            this@MoveActivity.speed = speed
+        }
+
+        override fun result(packageName: String, ok: Boolean, text: String) = runOnUiThread {
+            results = results + Triple(packageName, ok, text)
+        }
     }
 
-    private fun permissions() = if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-        else arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
-    private fun allowed() = permissions().all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
-    private fun size(bytes: Long) = Formatter.formatFileSize(this, bytes)
+    private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val missing = requiredPermissions().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) startPairing() else status = "缺少必要权限，请点“打开系统设置”允许后重试"
+    }
+
+    private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (contents == null) {
+            status = "已取消扫码"
+            return@registerForActivityResult
+        }
+        val invite = runCatching { MoveInvite.decode(contents) }.getOrElse {
+            status = it.message ?: "二维码无效"
+            return@registerForActivityResult
+        }
+        join(invite)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or WindowManager.LayoutParams.FLAG_SECURE)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        lifecycleScope.launch {
+            prefs.restore()
+            withContext(Dispatchers.IO) { staging.clear() }
+        }
         setContent { MaterialTheme { Surface(Modifier.fillMaxSize()) { Page() } } }
     }
 
-    @Composable private fun Page() {
-        Column(Modifier.fillMaxSize().systemBarsPadding().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    private fun size(bytes: Long) = Formatter.formatFileSize(this, bytes)
+
+    private fun requiredPermissions(): List<String> = buildList {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (isOld) add(Manifest.permission.CAMERA)
+    }
+
+    private fun describe(error: Throwable): String = when (error) {
+        is SocketTimeoutException -> "等待对方超时，请重新配对"
+        is EOFException -> "连接已断开，请重新配对"
+        is ConnectException -> "无法连接对方，请确认两台手机靠近并开启 Wi-Fi"
+        else -> error.message ?: "传输中断"
+    }
+
+    @Composable
+    private fun Page() {
+        Column(
+            modifier = Modifier.fillMaxSize().systemBarsPadding().padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Text("手机搬家", style = MaterialTheme.typography.headlineMedium)
             Text(status)
-            if (busy) {
-                if (progress > 0f) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { stop("已取消，已接收的完整备份仍保留") }) { Text("取消") }
-                    if (discovering) Button(onClick = { link?.discover() }) { Text("重新搜索") }
-                    if (exports.isNotEmpty()) Button(enabled = chosen.isNotEmpty(), onClick = {
-                        exports = emptyList()
-                        connect()
-                    }) { Text("发送所选 (${chosen.size})") }
+            when (phase) {
+                Phase.Role -> {
+                    Button(modifier = Modifier.fillMaxWidth(), onClick = { pickRole(true) }) { Text("我是旧手机（发送）") }
+                    Button(modifier = Modifier.fillMaxWidth(), onClick = { pickRole(false) }) { Text("我是新手机（接收）") }
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                        startActivity(Intent(this@MoveActivity, SplashActivity::class.java))
+                    }) { Text("高级工具（备份/恢复）") }
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+                        startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+                        )
+                    }) { Text("打开系统设置") }
                 }
-                LazyColumn(Modifier.weight(1f)) {
-                    items(exports) { item ->
-                        val app = item.snapshot
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(app.pkg in chosen, onCheckedChange = { checked ->
-                                if (checked) chosen.add(app.pkg) else chosen.remove(app.pkg)
-                            })
-                            Text("${item.label} · ${size(app.bytes)}\n${app.pkg} · ${if (app.parts.size > 1) "安装包和数据" else "仅安装包"}")
+
+                Phase.Pairing -> {
+                    if (isOld) {
+                        Button(modifier = Modifier.fillMaxWidth(), onClick = { scan() }) { Text("扫描新手机的二维码") }
+                    } else {
+                        qr?.let {
+                            Image(bitmap = it.asImageBitmap(), contentDescription = "配对二维码", modifier = Modifier.size(260.dp))
                         }
                     }
-                    items(devices) { device ->
-                        Button(onClick = {
-                            devices = emptyList(); discovering = false
-                            status = "连接中，请在新机接受系统邀请"
-                            runCatching { link?.join(device) }.onFailure { stop("无法连接，请检查直连权限") }
-                        }) { Text(device.deviceName.orEmpty().ifBlank { "未命名设备" }) }
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { reset("已取消配对") }) { Text("取消") }
+                }
+
+                Phase.Select -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("保留应用数据", modifier = Modifier.weight(1f))
+                        Switch(checked = keepData, onCheckedChange = { keepData = it })
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { selected.clear(); selected.addAll(apps.map { it.packageName }) }) { Text("全选") }
+                        OutlinedButton(onClick = { selected.clear() }) { Text("清空") }
+                    }
+                    LazyColumn(Modifier.weight(1f)) {
+                        items(apps) { app ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = app.packageName in selected,
+                                    onCheckedChange = { checked ->
+                                        if (checked) selected.add(app.packageName) else selected.remove(app.packageName)
+                                    },
+                                )
+                                Column {
+                                    Text(app.packageInfo.label.ifBlank { app.packageName })
+                                    Text("${app.packageName} · ${size(app.storageStatsBytes.toLong())}")
+                                }
+                            }
+                        }
+                    }
+                    Button(
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = selected.isNotEmpty(),
+                        onClick = { startMigration() },
+                    ) { Text("开始搬家（${selected.size}）") }
+                }
+
+                Phase.Running, Phase.Result -> {
+                    if (total > 0) {
+                        LinearProgressIndicator(progress = { done.toFloat() / total }, modifier = Modifier.fillMaxWidth())
+                        Text("已完成 $done / $total · 已传输 ${size(bytes)} · ${size(speed)}/s")
+                    }
+                    LazyColumn(Modifier.weight(1f)) {
+                        items(results) { item ->
+                            Text("${if (item.second) "成功" else "失败"} · ${item.first} · ${item.third}")
+                        }
+                    }
+                    if (phase == Phase.Running) {
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { reset("已取消") }) { Text("取消") }
+                    } else {
+                        Button(modifier = Modifier.fillMaxWidth(), onClick = { reset("可以重新开始") }) { Text("完成") }
                     }
                 }
-            } else {
-                if (received > 0) Button(onClick = {
-                    setResult(RESULT_OK, Intent().putExtra(RESTORE_DIR, store.root))
-                    finish()
-                }) { Text("查看并确认恢复 ($received)") }
-                Button(onClick = { pick(false) }) { Text("新手机 · 接收") }
-                Button(onClick = { pick(true) }) { Text("旧手机 · 选择备份") }
-                Text("只传本机主用户的应用备份。仅连接你自己的设备，迁移期间保持本页打开。恢复可能覆盖应用已有数据，登录状态不保证保留。")
-                OutlinedButton(onClick = { finish() }) { Text("返回首页") }
             }
         }
         prompt?.let { message ->
-            AlertDialog(onDismissRequest = { stop("已取消") }, title = { Text("请确认") },
-                text = { Text(message, Modifier.verticalScroll(rememberScrollState())) },
-                confirmButton = { TextButton(onClick = { approval?.complete(Unit); prompt = null }) { Text("确认") } },
-                dismissButton = { TextButton(onClick = { stop("已拒绝") }) { Text("拒绝") } })
+            AlertDialog(
+                onDismissRequest = { approval?.cancel() },
+                title = { Text("请确认") },
+                text = { Text(message) },
+                confirmButton = { TextButton(onClick = { approval?.complete(Unit) }) { Text("一致，继续") } },
+                dismissButton = { TextButton(onClick = { reset("已拒绝连接") }) { Text("不一致") } },
+            )
         }
     }
 
-    private var selection = emptyList<Export>()
-    private fun pick(send: Boolean) {
-        received = 0
-        busy = true; sending = send; status = "请选择首页配置的 DataBackup 目录"
-        job = lifecycleScope.launch {
-            val path = withContext(Dispatchers.IO) { localBackupSaveDir() }
-            val initial = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents",
-                "primary:" + path.removePrefix("/storage/emulated/0/"))
-            runCatching { folder.launch(initial) }.onFailure { stop("无法打开系统目录选择器") }
+    private fun pickRole(old: Boolean) {
+        isOld = old
+        val missing = requiredPermissions().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) startPairing() else permissionLauncher.launch(requiredPermissions().toTypedArray())
+    }
+
+    private fun newLink(owner: Boolean, onInvite: (MoveInvite) -> Unit, onFormed: (InetAddress) -> Unit): Boolean {
+        link?.close()
+        link = null
+        val created = runCatching {
+            MoveLink(this, owner = owner, onInvite = onInvite, onFormed = onFormed, onFail = { reset(it) })
         }
-    }
-
-    private fun load(uri: Uri) {
-        status = "检查本地备份目录…"
-        job = lifecycleScope.launch {
-            try {
-                store = withContext(Dispatchers.IO) { MoveStore(this@MoveActivity, repo, uri) }
-                if (sending) {
-                    selection = withContext(Dispatchers.IO) { store.exports() }
-                    check(selection.isNotEmpty()) { "没有可发送的主备份，请先在首页备份应用和安装包" }
-                    exports = selection
-                    status = "只选择你要传到新机的应用，备份可能含个人信息。"
-                } else connect()
-            } catch (e: Exception) { if (isActive) stop(e.message ?: "读取失败") }
+        val instance = created.getOrNull()
+        if (instance == null) {
+            status = "此手机不支持 Wi-Fi Direct，无法使用手机搬家"
+            phase = Phase.Role
+            return false
         }
+        link = instance
+        return true
     }
 
-    private fun connect() {
-        if (allowed()) startDirect() else permission.launch(permissions())
+    private fun startPairing() {
+        phase = Phase.Pairing
+        if (isOld) {
+            status = "点击按钮扫描新手机上的二维码"
+            return
+        }
+        status = "正在创建直连并生成二维码…"
+        if (!newLink(owner = true, onInvite = {
+                token = it.token
+                qr = qrBitmap(it.encode())
+                status = "请用旧手机扫描二维码"
+            }, onFormed = { startNewSession(it) })) return
+        link?.start()
     }
 
-    private fun startDirect() {
-        if (!busy) return
-        discovering = sending
-        status = if (sending) "选择新手机，若未发现请先在新机点接收" else "正在创建直连，请保持屏幕开启"
-        runCatching {
-            link = DirectLink(this, sending, { devices = it }, ::transfer, ::stop)
-            link!!.start()
-        }.onFailure { stop(it.message ?: "直连初始化失败") }
+    private fun scan() {
+        scanLauncher.launch(
+            ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setPrompt("扫描新手机上的二维码").setBeepEnabled(false).setOrientationLocked(true),
+        )
     }
 
-    private suspend fun confirm(message: String) = withContext(Dispatchers.Main) {
+    private fun join(invite: MoveInvite) {
+        token = invite.token
+        status = "正在连接新手机…"
+        if (!newLink(owner = false, onInvite = {}, onFormed = { startOldSession(it) })) return
+        link?.start()
+        link?.join(invite)
+    }
+
+    private fun qrBitmap(text: String): Bitmap {
+        val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 720, 720)
+        val pixels = IntArray(matrix.width * matrix.height)
+        for (y in 0 until matrix.height) {
+            for (x in 0 until matrix.width) {
+                pixels[y * matrix.width + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
+            }
+        }
+        return Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.RGB_565)
+    }
+
+    private suspend fun confirm(code: String) = withContext(Dispatchers.Main) {
         val answer = CompletableDeferred<Unit>()
         approval = answer
-        prompt = message
-        withTimeout(150000) { answer.await() }
-        approval = null
-        status = "等待对方确认…"
+        prompt = "请确认两台手机显示的核对码一致：\n\n$code"
+        try {
+            withTimeout(180000) { answer.await() }
+        } finally {
+            approval = null
+            prompt = null
+        }
     }
 
-    private fun transfer(address: InetAddress) {
+    private fun startOldSession(address: InetAddress) {
         val active = link ?: return
-        val send = sending
-        val storage = store
-        val entries = selection.filter { it.snapshot.pkg in chosen }.associateBy { it.snapshot.pkg }
-        discovering = false
-        status = if (send) "正在配对…" else "等待旧手机连接（3 分钟）"
+        status = "正在建立加密通道…"
+        val session = MoveSender(engine, staging, prefs, active, token, CHANNELS, sink, ::confirm)
+        sender = session
         job = lifecycleScope.launch {
             try {
-                withContext(Dispatchers.IO) {
-                    active.openSocket(address).use { raw ->
-                        MoveWire.connect(raw, !send).use { tls ->
-                            val input = DataInputStream(tls.inputStream.buffered())
-                            val out = DataOutputStream(tls.outputStream.buffered())
-                            confirm("两台手机的核对码必须完全一致：\n\n${MoveWire.code(tls)}\n\n不一致请拒绝。")
-                            MoveWire.ack(out)
-                            MoveWire.awaitAck(input)
-                            val apps = if (send) entries.values.map { it.snapshot } else MoveWire.header(input)
-                            val total = apps.sumOf { it.bytes }
-                            if (!send) {
-                                storage.checkTarget(apps)
-                                confirm("接收 ${apps.size} 个备份（${size(total)}）？\n" + apps.joinToString("\n") {
-                                    "${it.label} (${it.pkg}) · ${if (it.parts.size > 1) "安装包和数据" else "仅安装包"}"
-                                })
-                                MoveWire.ack(out)
-                            }
-                            var done = 0L
-                            var last = 0L
-                            val tick: (Long) -> Unit = { n ->
-                                ensureActive()
-                                done += n
-                                val time = android.os.SystemClock.elapsedRealtime()
-                                if (time - last > 250 || done == total) {
-                                    last = time
-                                    val current = done
-                                    runOnUiThread {
-                                        if (link === active) {
-                                            progress = current.toFloat() / total
-                                            status = "传输中 ${size(current)} / ${size(total)}"
-                                        }
-                                    }
-                                }
-                            }
-                            if (send) MoveWire.send(input, out, apps, { app, part ->
-                                storage.open(entries.getValue(app.pkg).files.getValue(part.name))
-                            }, tick) else {
-                                for (app in apps) {
-                                    storage.receive(app, input, out, tick)
-                                    if (app === apps.last()) active.markFinished()
-                                    withContext(Dispatchers.Main) { received++ }
-                                }
-                            }
-                            active.markFinished()
-                        }
-                    }
-                }
-                stop(if (send) "新手机已确认收到 ${entries.size} 个备份" else "备份已接收并校验，请选择应用确认恢复。")
+                runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }
+                session.connect(address)
+                val installed = withContext(Dispatchers.IO) { engine.installedApps() }
+                check(installed.isNotEmpty()) { "旧手机上没有可迁移的应用" }
+                apps = installed
+                selected.clear()
+                selected.addAll(installed.map { it.packageName })
+                phase = Phase.Select
+                status = "选择要迁移的应用"
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                if (isActive) stop("传输未完成：${e.message ?: "连接中断"}。请重新连接。")
+                reset(describe(e))
             }
         }
     }
 
-    private fun stop(message: String) {
-        job?.cancel(); job = null
-        approval?.cancel(); approval = null; prompt = null
-        link?.close(); link = null
-        busy = false; discovering = false; progress = 0f
-        selection = emptyList(); exports = emptyList(); devices = emptyList(); chosen.clear()
-        status = message
+    private fun startNewSession(address: InetAddress) {
+        val active = link ?: return
+        status = "等待旧手机扫码连接…"
+        job = lifecycleScope.launch {
+            try {
+                runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }
+                MoveReceiver(engine, staging, prefs, active, token, CHANNELS, sink, ::confirm) {
+                    runOnUiThread { phase = Phase.Running }
+                }.run(address)
+                phase = Phase.Result
+                status = "搬家完成"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                reset(describe(e))
+            }
+        }
+    }
+
+    private fun startMigration() {
+        val session = sender ?: return
+        val chosen = apps.filter { it.packageName in selected }
+        total = chosen.size
+        done = 0
+        bytes = 0L
+        speed = 0L
+        phase = Phase.Running
+        status = "正在打包并传输…"
+        job = lifecycleScope.launch {
+            try {
+                session.send(chosen, keepData)
+                phase = Phase.Result
+                status = "搬家完成"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                reset(describe(e))
+            }
+        }
+    }
+
+    private fun reset(message: String, blocking: Boolean = false) {
+        job?.cancel()
+        job = null
+        approval?.cancel()
+        approval = null
+        prompt = null
+        sender?.close()
+        sender = null
+        link?.close()
+        link = null
+        phase = Phase.Role
+        qr = null
+        apps = emptyList()
+        selected.clear()
+        results = emptyList()
+        done = 0
+        total = 0
+        bytes = 0L
+        speed = 0L
+        if (message.isNotEmpty()) status = message
+        if (blocking) {
+            runBlocking { prefs.restore() }
+            staging.clear()
+        } else {
+            lifecycleScope.launch {
+                prefs.restore()
+                withContext(Dispatchers.IO) { staging.clear() }
+            }
+        }
     }
 
     override fun onDestroy() {
-        stop("")
+        reset("", blocking = true)
         super.onDestroy()
     }
 }

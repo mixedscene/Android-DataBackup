@@ -1,0 +1,163 @@
+package com.xayah.databackup.move
+
+import android.content.Context
+import android.os.Build
+import com.xayah.core.data.repository.AppsRepo
+import com.xayah.core.data.repository.PackageRepository
+import com.xayah.core.database.dao.TaskDao
+import com.xayah.core.model.CompressionType
+import com.xayah.core.model.DataState
+import com.xayah.core.model.DataType
+import com.xayah.core.model.OpType
+import com.xayah.core.model.TaskType
+import com.xayah.core.model.database.PackageDataStates
+import com.xayah.core.model.database.PackageEntity
+import com.xayah.core.model.database.TaskDetailPackageEntity
+import com.xayah.core.model.database.TaskEntity
+import com.xayah.core.rootservice.service.RemoteRootService
+import com.xayah.core.service.util.PackagesBackupUtil
+import com.xayah.core.service.util.PackagesRestoreUtil
+import com.xayah.core.util.DateUtil
+import com.xayah.core.util.GsonUtil
+import com.xayah.core.util.command.BaseUtil
+import com.xayah.core.util.command.Pm
+import com.xayah.core.util.command.SELinux
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.File
+import javax.inject.Inject
+
+/** Packs one app on the old phone and installs it back on the new phone. */
+internal class MoveEngine @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val root: RemoteRootService,
+    private val appsRepo: AppsRepo,
+    private val pkgRepo: PackageRepository,
+    private val taskDao: TaskDao,
+    private val backup: PackagesBackupUtil,
+    private val restore: PackagesRestoreUtil,
+    private val gson: GsonUtil,
+) {
+    companion object {
+        private val DATA_TYPES = listOf(
+            DataType.PACKAGE_USER, DataType.PACKAGE_USER_DE, DataType.PACKAGE_DATA,
+            DataType.PACKAGE_OBB, DataType.PACKAGE_MEDIA,
+        )
+        private const val MARGIN = 64L * 1024 * 1024
+    }
+
+    suspend fun installedApps(): List<PackageEntity> {
+        appsRepo.fullInitialize { _, _, _ -> }
+        return pkgRepo.queryPackages(OpType.BACKUP, blocked = false)
+            .filter { it.userId == 0 && !it.isSystemApp && it.packageName != context.packageName }
+            .sortedBy { it.packageInfo.label.lowercase() }
+    }
+
+    fun needOnOldPhone(entity: PackageEntity): Long = (entity.storageStatsBytes * 1.3).toLong() + MARGIN
+
+    fun needOnNewPhone(app: MoveApp): Long = app.apk.size * 2 + (app.dataBytes * 1.2).toLong() + MARGIN
+
+    private fun states(keepData: Boolean, present: Set<String> = DATA_TYPES.map { it.type }.toSet()): PackageDataStates {
+        fun state(type: String) = if (keepData && type in present) DataState.Selected else DataState.NotSelected
+        val extra = if (keepData) DataState.Selected else DataState.NotSelected
+        return PackageDataStates(
+            apkState = DataState.Selected,
+            userState = state(DataType.PACKAGE_USER.type),
+            userDeState = state(DataType.PACKAGE_USER_DE.type),
+            dataState = state(DataType.PACKAGE_DATA.type),
+            obbState = state(DataType.PACKAGE_OBB.type),
+            mediaState = state(DataType.PACKAGE_MEDIA.type),
+            permissionState = extra,
+            ssaidState = extra,
+        )
+    }
+
+    private suspend fun newDetail(opType: OpType, dir: File, entity: PackageEntity): TaskDetailPackageEntity {
+        val now = DateUtil.getTimestamp()
+        val task = TaskEntity(0, opType, TaskType.PACKAGE, now, now, backupDir = dir.parentFile?.path ?: dir.path, isProcessing = true)
+        val taskId = taskDao.upsert(task)
+        return TaskDetailPackageEntity(taskId = taskId, packageEntity = entity).also { it.id = taskDao.upsert(it) }
+    }
+
+    private fun compressionOf(partName: String): CompressionType =
+        CompressionType.values().first { it.suffix == partName.substringAfter('.') }
+
+    private fun parts(dir: File): List<MovePart> = dir.listFiles().orEmpty()
+        .mapNotNull { runCatching { MovePart(it.name, it.length()) }.getOrNull() }
+        .sortedBy { it.name }
+
+    private suspend fun handOver(dir: File) {
+        val uid = context.applicationInfo.uid.toUInt()
+        SELinux.chown(uid = uid, gid = uid, path = dir.path)
+        BaseUtil.execute("chmod", "-R", "u+rwX,go+rX", dir.path)
+        dir.parentFile?.path?.let { parent ->
+            val label = SELinux.getContext(path = parent).outString.trim()
+            if (label.isNotEmpty()) SELinux.chcon(context = label, path = dir.path)
+        }
+    }
+
+    suspend fun pack(source: PackageEntity, index: Int, keepData: Boolean, dir: File): MoveApp {
+        val entity = source.copy(id = 0)
+        root.forceStopPackageAsUser(entity.packageName, 0)
+        dir.deleteRecursively()
+        check(dir.mkdirs()) { "无法创建暂存目录" }
+        val detail = newDetail(OpType.BACKUP, dir, entity)
+        entity.dataStates = states(keepData)
+        entity.indexInfo.compressionType = CompressionType.TAR
+        check(backup.backupApk(entity, null, detail, dir.path).code == 0) { "安装包打包失败" }
+        var data = keepData
+        if (keepData) {
+            entity.indexInfo.compressionType = CompressionType.LZ4
+            for (type in DATA_TYPES) {
+                if (backup.backupData(entity, detail, null, type, dir.path).code == -1) {
+                    data = false
+                    break
+                }
+            }
+            if (data) {
+                backup.backupPermissions(entity)
+                backup.backupSsaid(entity)
+            }
+        }
+        if (!data) dir.listFiles()?.filter { !it.name.startsWith("apk.") }?.forEach { it.delete() }
+        val parts = parts(dir)
+        check(parts.any { it.type == "apk" }) { "安装包打包失败" }
+        handOver(dir)
+        return MoveApp(index, entity.packageName, entity.packageInfo.versionCode, data, parts, packMeta(gson.toJson(entity)))
+    }
+
+    private fun installedVersion(packageName: String): Long = runCatching {
+        val info = context.packageManager.getPackageInfo(packageName, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
+    }.getOrDefault(-1L)
+
+    suspend fun install(app: MoveApp, dir: File): String {
+        val entity = gson.fromJson<PackageEntity?>(unpackMeta(app.meta), PackageEntity::class.java)
+            ?: throw IllegalStateException("元数据为空")
+        check(entity.packageName == app.pkg) { "元数据与包名不一致" }
+        entity.id = 0
+        entity.indexInfo.opType = OpType.RESTORE
+        entity.indexInfo.cloud = ""
+        entity.indexInfo.userId = 0
+        entity.indexInfo.preserveId = 0
+        entity.indexInfo.backupDir = dir.parentFile?.path ?: dir.path
+        entity.extraInfo.activated = false
+        entity.dataStates = states(app.keepData, app.parts.map { it.type }.toSet())
+        val detail = newDetail(OpType.RESTORE, dir, entity)
+
+        entity.indexInfo.compressionType = compressionOf(app.apk.name)
+        check(restore.restoreApk(0, entity, detail, dir.path).code == 0) { "安装失败" }
+        check(installedVersion(app.pkg) == app.versionCode) { "安装后版本与旧手机不一致" }
+        // Overwrite install keeps the old data directory; drop it before writing migrated data.
+        check(Pm.clear(0, app.pkg).code == 0) { "无法清空新机上的旧数据" }
+        if (!app.keepData) return "已安装并清空原有数据"
+
+        app.dataParts.forEach { part ->
+            entity.indexInfo.compressionType = compressionOf(part.name)
+            val type = DATA_TYPES.first { it.type == part.type }
+            check(restore.restoreData(0, entity, detail, type, dir.path).code == 0) { "数据回填失败：${part.type}" }
+        }
+        restore.restorePermissions(0, entity)
+        restore.restoreSsaid(0, entity)
+        return "已安装并回填数据"
+    }
+}

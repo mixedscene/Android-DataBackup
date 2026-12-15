@@ -14,6 +14,7 @@ object Pm {
             "$QUOTE$userId$QUOTE",
             "-r",
             "-t",
+            "-d",
             "$QUOTE$src$QUOTE",
         )
     } else if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.TIRAMISU) {
@@ -26,6 +27,7 @@ object Pm {
             "$QUOTE$userId$QUOTE",
             "-r",
             "-t",
+            "-d",
             "$QUOTE$src$QUOTE",
         )
     } else {
@@ -39,7 +41,18 @@ object Pm {
             "$QUOTE$userId$QUOTE",
             "-r",
             "-t",
+            "-d",
             "$QUOTE$src$QUOTE",
+        )
+    }
+
+    suspend fun clear(userId: Int, packageName: String): ShellResult = run {
+        // pm clear --user "$userId" "$packageName"
+        execute(
+            "clear",
+            "--user",
+            "$QUOTE$userId$QUOTE",
+            "$QUOTE$packageName$QUOTE",
         )
     }
 
@@ -50,7 +63,9 @@ object Pm {
                 "install-create",
                 "--user",
                 "$QUOTE$userId$QUOTE",
+                "-r",
                 "-t",
+                "-d",
                 "|",
                 "grep -E -o '[0-9]+'",
             )
@@ -62,7 +77,9 @@ object Pm {
                 "com.android.vending",
                 "--user",
                 "$QUOTE$userId$QUOTE",
+                "-r",
                 "-t",
+                "-d",
                 "|",
                 "grep -E -o '[0-9]+'",
             )
@@ -75,7 +92,9 @@ object Pm {
                 "com.android.vending",
                 "--user",
                 "$QUOTE$userId$QUOTE",
+                "-r",
                 "-t",
+                "-d",
                 "|",
                 "grep -E -o '[0-9]+'",
             )

@@ -397,7 +397,7 @@ internal class MoveReceiver(
         }
     }
 
-    private fun pull(
+    private suspend fun pull(
         channel: MoveChannel,
         tasks: ReceiveChannel<RangeTask>,
         app: MoveApp,

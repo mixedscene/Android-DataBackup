@@ -13,14 +13,14 @@ internal fun interface MoveTransport {
  * Manual fallback: the old phone joined the new phone's group through the system Wi-Fi settings,
  * so the app only has to open plain sockets to the group owner.
  */
-internal class MoveManual(private val address: InetAddress) : MoveTransport {
+internal class MoveManual(private val address: InetAddress, private val token: String) : MoveTransport {
     private val sockets = CopyOnWriteArrayList<Socket>()
 
     @Volatile private var closed = false
 
     override fun open(count: Int): List<Socket> {
         check(!closed) { "已取消" }
-        return MoveWire.connectSockets(address, count, sockets) { !closed }
+        return MoveWire.connectSockets(address, count, sockets, token) { !closed }
     }
 
     fun close() {

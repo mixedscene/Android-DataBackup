@@ -3,6 +3,7 @@ package com.xayah.databackup.move
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -110,15 +111,17 @@ class MoveWireTest {
         val worker = Executors.newSingleThreadExecutor()
         try {
             ServerSocket(0, 4, InetAddress.getLoopbackAddress()).use { listener ->
-                val server = worker.submit<String> {
-                    val sockets = List(3) { listener.accept() }
-                    val identity = MoveWire.identity()
-                    val controlTls = MoveWire.connect(sockets[0], true, identity)
-                    assertTrue(MoveWire.channel(controlTls, MOVE_CONTROL))
-                    val control = MoveChannel(controlTls)
-                    val dataTls = MoveWire.connect(sockets[1], true, identity)
-                    assertTrue(MoveWire.channel(dataTls, MOVE_DATA))
-                    val data = MoveChannel(dataTls)
+                val server = worker.submit<Boolean> {
+                    val accepted = List(3) { listener.accept() }
+                    val byIndex = arrayOfNulls<Socket>(3)
+                    // Channels are identified by their header, in reverse accept order on purpose.
+                    accepted.reversed().forEach { socket ->
+                        val index = MoveWire.identify(socket, "123456", 3)
+                        assertNull(byIndex[index])
+                        byIndex[index] = socket
+                    }
+                    val control = MoveChannel(byIndex[0]!!)
+                    val data = MoveChannel(byIndex[2]!!)
                     assertEquals(listOf("HELLO", MOVE_VERSION.toString(), "123456", "2"), control.line.fields())
                     control.out.line("READY")
                     assertEquals(listOf("START", "1"), control.line.fields())
@@ -132,18 +135,16 @@ class MoveWireTest {
                     assertEquals(listOf("ACK", "0"), control.line.fields())
                     assertEquals("FIN", control.line.fields()[0])
                     control.out.line("BYE")
-                    val code = MoveWire.code(controlTls, "123456")
-                    sockets.forEach { it.close() }
-                    code
+                    accepted.forEach { it.close() }
+                    true
                 }
                 val sockets = List(3) { Socket(listener.inetAddress, listener.localPort) }
-                val identity = MoveWire.identity()
-                val controlTls = MoveWire.connect(sockets[0], false, identity)
-                assertTrue(MoveWire.channel(controlTls, MOVE_CONTROL))
-                val control = MoveChannel(controlTls)
-                val dataTls = MoveWire.connect(sockets[1], false, identity)
-                assertTrue(MoveWire.channel(dataTls, MOVE_DATA))
-                val data = MoveChannel(dataTls)
+                sockets.forEachIndexed { index, socket ->
+                    socket.tcpNoDelay = true
+                    DataOutputStream(socket.getOutputStream()).line("PM1 $MOVE_VERSION 123456 $index")
+                }
+                val control = MoveChannel(sockets[0])
+                val data = MoveChannel(sockets[2])
                 control.out.line("HELLO $MOVE_VERSION 123456 2")
                 assertEquals("READY", control.line.fields()[0])
                 control.out.line("START 1")
@@ -162,11 +163,8 @@ class MoveWireTest {
                 control.out.line("ACK 0")
                 control.out.line("FIN")
                 assertEquals("BYE", control.line.fields()[0])
-                val clientCode = MoveWire.code(controlTls, "123456")
-                // Close the client side before waiting, otherwise the server's TLS close can block.
                 sockets.forEach { it.close() }
-                assertEquals(clientCode, server.get(10, TimeUnit.SECONDS))
-                assertEquals(19, clientCode.length)
+                assertTrue(server.get(10, TimeUnit.SECONDS))
             }
         } finally {
             worker.shutdownNow()

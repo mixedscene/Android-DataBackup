@@ -2,9 +2,9 @@ package com.xayah.databackup.move
 
 import com.xayah.core.model.database.PackageEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -23,8 +23,6 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import javax.net.ssl.SSLSocket
-import okhttp3.tls.HeldCertificate
 
 internal interface MoveSink {
     fun status(text: String)
@@ -32,9 +30,9 @@ internal interface MoveSink {
     fun result(packageName: String, ok: Boolean, text: String)
 }
 
-internal class MoveChannel(private val tls: SSLSocket) {
-    val out = DataOutputStream(tls.outputStream.buffered(MOVE_BUFFER))
-    val input = DataInputStream(tls.inputStream.buffered(MOVE_BUFFER))
+internal class MoveChannel(private val socket: Socket) {
+    val out = DataOutputStream(socket.getOutputStream().buffered(MOVE_BUFFER))
+    val input = DataInputStream(socket.getInputStream().buffered(MOVE_BUFFER))
     val line = MoveLine(input)
     private val writeLock = Mutex()
 
@@ -43,13 +41,15 @@ internal class MoveChannel(private val tls: SSLSocket) {
     suspend fun app(app: MoveApp) = writeLock.withLock { out.writeApp(app) }
 
     fun timeout(millis: Int) {
-        tls.soTimeout = millis
+        socket.soTimeout = millis
     }
 
-    fun close() = tls.close()
+    fun close() {
+        runCatching { socket.close() }
+    }
 }
 
-private const val CONTROL_TIMEOUT = 30 * 60_000
+private const val CONTROL_TIMEOUT = 60 * 60_000
 
 private data class RangeTask(val part: MovePart, val offset: Long, val length: Long)
 
@@ -61,7 +61,6 @@ internal class MoveSender(
     private val token: String,
     private val channels: Int,
     private val sink: MoveSink,
-    private val confirm: suspend (String) -> Unit,
 ) {
     private data class Served(val app: MoveApp, val dir: File)
 
@@ -77,17 +76,9 @@ internal class MoveSender(
             prefs.pin()
             val opened = transport.open(channels + 1)
             sockets = opened
-            val identity = MoveWire.identity()
-            val controlTls = MoveWire.connect(opened[0], server = false, identity = identity)
-            check(MoveWire.channel(controlTls, MOVE_CONTROL)) { "控制通道类型不符" }
-            val controlChannel = MoveChannel(controlTls)
+            val controlChannel = MoveChannel(opened[0])
             control = controlChannel
-            data = opened.drop(1).map { socket ->
-                val tls = MoveWire.connect(socket, server = false, identity = identity)
-                check(MoveWire.channel(tls, MOVE_DATA)) { "数据通道类型不符" }
-                MoveChannel(tls)
-            }
-            confirm(MoveWire.code(controlTls, token))
+            data = opened.drop(1).map { MoveChannel(it) }
             controlChannel.timeout(CONTROL_TIMEOUT)
             controlChannel.send("HELLO $MOVE_VERSION $token $channels")
             val hello = controlChannel.line.fields()
@@ -246,7 +237,7 @@ internal class MoveSender(
             }
         } catch (_: Exception) {
         } finally {
-            runCatching { channel.close() }
+            channel.close()
         }
     }
 
@@ -254,8 +245,8 @@ internal class MoveSender(
         running = false
         served = null
         sockets.forEach { runCatching { it.close() } }
-        data.forEach { runCatching { it.close() } }
-        runCatching { control?.close() }
+        data.forEach { it.close() }
+        control?.close()
         control = null
         data = emptyList()
         sockets = emptyList()
@@ -270,7 +261,6 @@ internal class MoveReceiver(
     private val token: String,
     private val channels: Int,
     private val sink: MoveSink,
-    private val confirm: suspend (String) -> Unit,
     private val onStarted: () -> Unit,
 ) {
     suspend fun run(transport: MoveTransport) = withContext(Dispatchers.IO) {
@@ -284,26 +274,25 @@ internal class MoveReceiver(
             try {
                 prefs.pin()
                 sockets = transport.open(channels + 1)
-                val identity = MoveWire.identity()
-                val controlTls = MoveWire.connect(sockets[0], server = true, identity = identity)
-                check(MoveWire.channel(controlTls, MOVE_CONTROL)) { "控制通道类型不符" }
-                val control = MoveChannel(controlTls)
-                val data = sockets.drop(1).map { socket ->
-                    val tls = MoveWire.connect(socket, server = true, identity = identity)
-                    check(MoveWire.channel(tls, MOVE_DATA)) { "数据通道类型不符" }
-                    MoveChannel(tls)
+                val byIndex = arrayOfNulls<Socket>(channels + 1)
+                for (socket in sockets) {
+                    val index = MoveWire.identify(socket, token, channels + 1)
+                    require(byIndex[index] == null) { "数据通道重复，请重新配对" }
+                    byIndex[index] = socket
                 }
-                confirm(MoveWire.code(controlTls, token))
+                require(byIndex.all { it != null }) { "数据通道不完整，请重新配对" }
+                val control = MoveChannel(byIndex[0]!!)
+                val data = (1..channels).map { MoveChannel(byIndex[it]!!) }
+                control.timeout(CONTROL_TIMEOUT)
 
                 val hello = control.line.fields()
                 check(hello.size == 4 && hello[0] == "HELLO" && hello[1].toInt() == MOVE_VERSION) { "两台手机版本不一致" }
                 if (hello[2] != token) {
-                    control.send("DENY ${encodeText("配对令牌不一致，请重新扫码")}")
-                    error("配对令牌不一致，请重新扫码")
+                    control.send("DENY ${encodeText("配对码不一致，请重新扫码")}")
+                    error("配对码不一致，请重新扫码")
                 }
                 check(hello[3].toInt() == channels) { "数据通道数量不一致" }
                 control.send("READY")
-                control.timeout(CONTROL_TIMEOUT)
 
                 val start = control.line.fields()
                 check(start.size == 2 && start[0] == "START") { "未收到开始指令" }
@@ -386,10 +375,11 @@ internal class MoveReceiver(
                     }
                 }
                 installQueue.close()
+                // The old phone stops waiting as soon as BYE arrives; installs may still be finishing.
+                control.send("BYE")
                 installer?.join()
                 running = false
                 ticker?.cancel()
-                control.send("BYE")
             } finally {
                 running = false
                 ticker?.cancel()
@@ -407,7 +397,7 @@ internal class MoveReceiver(
         }
     }
 
-    private suspend fun pull(
+    private fun pull(
         channel: MoveChannel,
         tasks: ReceiveChannel<RangeTask>,
         app: MoveApp,

@@ -5,26 +5,19 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
-import java.security.cert.X509Certificate
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
-import javax.net.ssl.SSLContext
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.X509TrustManager
-import okhttp3.tls.HandshakeCertificates
-import okhttp3.tls.HeldCertificate
 
 internal const val MOVE_PORT = 42761
 internal const val MOVE_VERSION = 1
 internal const val MOVE_RANGE = 4L * 1024 * 1024
 internal const val MOVE_BUFFER = 1024 * 1024
-internal const val MOVE_CONTROL: Byte = 1
-internal const val MOVE_DATA: Byte = 2
 
 internal data class MovePart(val name: String, val size: Long) {
     init {
@@ -163,64 +156,59 @@ internal fun MoveLine.readApp(head: List<String> = fields()): MoveApp {
     return MoveApp(index, pkg, version, keepData, parts, meta[1])
 }
 
+/**
+ * Plain TCP session: data is checked for integrity per range, never encrypted.
+ * The old phone labels every socket with the pairing token and its channel number,
+ * so the new phone does not depend on accept order or on vendor TLS stacks.
+ */
 internal object MoveWire {
-    // No public CA is involved. Both people compare the same pair of ephemeral
-    // TLS identities before any manifest or data is exchanged.
-    fun identity(): HeldCertificate = HeldCertificate.Builder().commonName("PhoneMove").build()
-
-    fun connect(raw: Socket, server: Boolean, identity: HeldCertificate): SSLSocket {
-        val keys = HandshakeCertificates.Builder().heldCertificate(identity).build()
-        val peer = object : X509TrustManager {
-            // An empty issuer list makes some phones send no certificate at all.
-            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf(identity.certificate)
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = checkPeer(chain)
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) = checkPeer(chain)
-            private fun checkPeer(chain: Array<X509Certificate>) {
-                require(chain.isNotEmpty() && chain.size <= 3) { "证书链异常" }
-                for (index in 0 until chain.size - 1) chain[index].verify(chain[index + 1].publicKey)
-                val leaf = chain.first()
-                if (leaf.issuerX500Principal == leaf.subjectX500Principal) leaf.verify(leaf.publicKey)
+    /** Old phone side: opens plain sockets to the group owner, retrying while its listener is not up yet. */
+    fun connectSockets(address: InetAddress, count: Int, sockets: MutableList<Socket>, token: String, alive: () -> Boolean): List<Socket> {
+        val target = InetSocketAddress(address, MOVE_PORT)
+        return List(count) { index ->
+            var attempt = 0
+            var socket: Socket
+            while (true) {
+                socket = Socket()
+                socket.tcpNoDelay = true
+                try {
+                    socket.connect(target, 5000)
+                    if (!alive()) {
+                        runCatching { socket.close() }
+                        throw IOException("已取消")
+                    }
+                    break
+                } catch (e: IOException) {
+                    runCatching { socket.close() }
+                    if (++attempt >= 60 || !alive()) throw e
+                    Thread.sleep(1000)
+                }
             }
+            sockets += socket
+            try {
+                DataOutputStream(socket.getOutputStream()).line("PM1 $MOVE_VERSION $token $index")
+            } catch (e: Exception) {
+                runCatching { socket.close() }
+                throw e
+            }
+            socket
         }
-        val ctx = SSLContext.getInstance("TLS")
-        ctx.init(arrayOf(keys.keyManager), arrayOf(peer), null)
-        val tls = ctx.socketFactory.createSocket(raw, raw.inetAddress.hostAddress, raw.port, true) as SSLSocket
-        tls.useClientMode = !server
-        // Mutual TLS is not required: the pairing token and the on-screen code authenticate the peer,
-        // and client certificates are the part most vendor TLS stacks reject.
-        tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
-        tls.tcpNoDelay = true
-        tls.soTimeout = 30000
-        tls.startHandshake()
-        // Callers set their own deadline on the control channel; data channels idle between apps.
-        tls.soTimeout = 0
-        return tls
     }
 
-    /** Both sides derive the same code from the pairing token and the group owner's certificate. */
-    fun code(tls: SSLSocket, token: String): String {
-        val session = tls.session
-        val owner = if (tls.useClientMode) session.peerCertificates.firstOrNull() else session.localCertificates?.firstOrNull()
-        require(owner != null) { "未取得对端证书" }
-        val hash = MessageDigest.getInstance("SHA-256")
-        hash.update(token.toByteArray(Charsets.UTF_8))
-        hash.update(owner.encoded)
-        return hash.digest().take(8).joinToString("") { "%02X".format(it) }.chunked(4).joinToString(" ")
-    }
-
-    fun channel(tls: SSLSocket, type: Byte): Boolean {
-        val out = DataOutputStream(tls.outputStream)
-        val input = DataInputStream(tls.inputStream)
-        tls.soTimeout = 30000
+    /** New phone side: reads the label of an accepted socket and returns its channel index. */
+    fun identify(socket: Socket, token: String, channels: Int): Int {
+        socket.soTimeout = 15000
         try {
-            if (tls.useClientMode) {
-                out.writeByte(type.toInt())
-                out.flush()
-                return true
-            }
-            return input.readUnsignedByte() == type.toInt()
+            // Unbuffered on purpose: the session creates its own buffered stream on the same socket.
+            val fields = MoveLine(DataInputStream(socket.getInputStream())).fields()
+            require(fields.size == 4 && fields[0] == "PM1") { "不是手机搬家的连接" }
+            require(fields[1].toInt() == MOVE_VERSION) { "两台手机的搬家组件版本不一致，请安装同一版 APK" }
+            require(fields[2] == token) { "配对码不一致，请重新配对" }
+            val index = fields[3].toInt()
+            require(index in 0 until channels) { "通道编号异常" }
+            return index
         } finally {
-            tls.soTimeout = 0
+            socket.soTimeout = 0
         }
     }
 
@@ -242,29 +230,6 @@ internal object MoveWire {
         }
         out.write(digest.digest())
         out.flush()
-    }
-
-    /** Connects plain sockets to the group owner, retrying while its listener is not up yet. */
-    fun connectSockets(address: InetAddress, count: Int, sockets: MutableList<Socket>, alive: () -> Boolean): List<Socket> {
-        val target = InetSocketAddress(address, MOVE_PORT)
-        return List(count) {
-            var attempt = 0
-            var socket: Socket
-            while (true) {
-                socket = Socket()
-                socket.tcpNoDelay = true
-                try {
-                    socket.connect(target, 5000)
-                    break
-                } catch (e: java.io.IOException) {
-                    runCatching { socket.close() }
-                    if (++attempt >= 120 || !alive()) throw e
-                    Thread.sleep(1000)
-                }
-            }
-            sockets += socket
-            socket
-        }
     }
 
     fun receiveRange(input: DataInputStream, target: RandomAccessFile, offset: Long, length: Long, tick: (Long) -> Unit): Boolean {

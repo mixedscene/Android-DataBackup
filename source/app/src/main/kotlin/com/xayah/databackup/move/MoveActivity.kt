@@ -60,14 +60,11 @@ import com.xayah.core.util.command.BaseUtil
 import com.xayah.databackup.SplashActivity
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import java.io.EOFException
 import java.io.File
 import java.net.ConnectException
@@ -93,13 +90,11 @@ class MoveActivity : ComponentActivity() {
     private var manual: MoveManual? = null
     private var sender: MoveSender? = null
     private var job: Job? = null
-    private var approval: CompletableDeferred<Unit>? = null
     private var token = ""
 
     private var isOld by mutableStateOf(false)
     private var phase by mutableStateOf(Phase.Role)
     private var status by mutableStateOf("两台手机都需已 Root 并安装同一版本。")
-    private var prompt by mutableStateOf<String?>(null)
     private var qr by mutableStateOf<Bitmap?>(null)
     private var invite by mutableStateOf<MoveInvite?>(null)
     private var ownerAddress by mutableStateOf("")
@@ -194,7 +189,6 @@ class MoveActivity : ComponentActivity() {
             is SocketTimeoutException -> "等待对方超时，请重新配对"
             is EOFException -> "连接已断开，请重新配对"
             is ConnectException -> "无法连接对方，请确认两台手机靠近并开启 Wi-Fi"
-            is javax.net.ssl.SSLException -> "加密通道建立失败，请重新配对"
             else -> error.message ?: "传输中断"
         }
         return "$side：$reason（${error.javaClass.simpleName}）"
@@ -326,15 +320,6 @@ class MoveActivity : ComponentActivity() {
                 confirmButton = { TextButton(onClick = { crash = null }) { Text("关闭") } },
             )
         }
-        prompt?.let { message ->
-            AlertDialog(
-                onDismissRequest = { approval?.cancel() },
-                title = { Text("请确认") },
-                text = { Text(message) },
-                confirmButton = { TextButton(onClick = { approval?.complete(Unit) }) { Text("一致，继续") } },
-                dismissButton = { TextButton(onClick = { reset("已拒绝连接") }) { Text("不一致") } },
-            )
-        }
     }
 
     private fun openWifiSettings() {
@@ -394,9 +379,6 @@ class MoveActivity : ComponentActivity() {
     private fun stopSession() {
         job?.cancel()
         job = null
-        approval?.cancel()
-        approval = null
-        prompt = null
         runCatching { sender?.close() }
         sender = null
         runCatching { link?.close() }
@@ -428,7 +410,7 @@ class MoveActivity : ComponentActivity() {
         token = value
         manualOpen = false
         stopSession()
-        manual = MoveManual(parsed)
+        manual = MoveManual(parsed, token)
         status = "正在连接新手机…"
         startOldSession(MoveTransport { manual!!.open(it) })
     }
@@ -444,21 +426,9 @@ class MoveActivity : ComponentActivity() {
         return Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.RGB_565)
     }
 
-    private suspend fun confirm(code: String) = withContext(Dispatchers.Main) {
-        val answer = CompletableDeferred<Unit>()
-        approval = answer
-        prompt = "请确认两台手机显示的核对码一致：\n\n$code"
-        try {
-            withTimeout(180000) { answer.await() }
-        } finally {
-            approval = null
-            prompt = null
-        }
-    }
-
     private fun startOldSession(transport: MoveTransport) {
-        status = "正在建立加密通道…"
-        val session = MoveSender(engine, staging, prefs, token, CHANNELS, sink, ::confirm)
+        status = "正在建立连接…"
+        val session = MoveSender(engine, staging, prefs, token, CHANNELS, sink)
         sender = session
         job = lifecycleScope.launch {
             try {
@@ -471,8 +441,6 @@ class MoveActivity : ComponentActivity() {
                 selected.addAll(installed.map { it.packageName })
                 phase = Phase.Select
                 status = "选择要迁移的应用"
-            } catch (e: TimeoutCancellationException) {
-                reset("等待确认超时，请重新配对")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -486,13 +454,11 @@ class MoveActivity : ComponentActivity() {
         job = lifecycleScope.launch {
             try {
                 runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }
-                MoveReceiver(engine, staging, prefs, token, CHANNELS, sink, ::confirm) {
+                MoveReceiver(engine, staging, prefs, token, CHANNELS, sink) {
                     runOnUiThread { phase = Phase.Running }
                 }.run(transport)
                 phase = Phase.Result
                 status = "搬家完成"
-            } catch (e: TimeoutCancellationException) {
-                reset("等待确认超时，请重新配对")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -515,8 +481,6 @@ class MoveActivity : ComponentActivity() {
                 session.send(chosen, keepData)
                 phase = Phase.Result
                 status = "搬家完成"
-            } catch (e: TimeoutCancellationException) {
-                reset("等待确认超时，请重新配对")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

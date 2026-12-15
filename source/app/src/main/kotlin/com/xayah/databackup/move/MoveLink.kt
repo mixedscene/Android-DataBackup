@@ -62,6 +62,7 @@ internal class MoveLink(
     private var formed = false
     private var target = ""
     private var invite: MoveInvite? = null
+    private var joinToken = ""
     private var generation = 0
     private var attempts = 0
     private var searchAttempts = 0
@@ -233,8 +234,7 @@ internal class MoveLink(
                                 return@requestConnectionInfo
                             }
                             formed = true
-                            // The session started from onFormed binds the listener, so announce the code afterwards.
-                            runCatching { onFormed(address) }.onFailure { notifyFailure(it) }
+                            // The invitation (and its token) must reach the app before the session starts.
                             runCatching {
                                 onInvite(
                                     MoveInvite(
@@ -245,6 +245,7 @@ internal class MoveLink(
                                     ),
                                 )
                             }.onFailure { notifyFailure(it) }
+                            runCatching { onFormed(address) }.onFailure { notifyFailure(it) }
                         } catch (e: Exception) {
                             report(e)
                         }
@@ -262,6 +263,7 @@ internal class MoveLink(
         if (closed || joining) return
         joining = true
         target = invite.mac
+        joinToken = invite.token
         this.invite = invite
         deadline = SystemClock.elapsedRealtime() + 120_000L
         handler.postDelayed(negotiationTimeout, 120_000L)
@@ -365,7 +367,7 @@ internal class MoveLink(
         check(!closed) { "已取消" }
         val target = InetSocketAddress(address, MOVE_PORT)
         sessionStarted = true
-        if (!owner) return MoveWire.connectSockets(address, count, sockets) { !closed }
+        if (!owner) return MoveWire.connectSockets(address, count, sockets, joinToken) { !closed }
         val server = ServerSocket()
         listener = server
         try {
@@ -380,6 +382,10 @@ internal class MoveLink(
             server.soTimeout = 600_000
             return List(count) {
                 val socket = server.accept()
+                if (closed) {
+                    runCatching { socket.close() }
+                    throw java.io.IOException("已取消")
+                }
                 sockets += socket
                 socket.tcpNoDelay = true
                 socket

@@ -19,7 +19,6 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.RandomAccessFile
-import java.net.InetAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
@@ -59,7 +58,6 @@ internal class MoveSender(
     private val engine: MoveEngine,
     private val staging: MoveStaging,
     private val prefs: MovePrefs,
-    private val link: MoveLink,
     private val token: String,
     private val channels: Int,
     private val sink: MoveSink,
@@ -74,10 +72,10 @@ internal class MoveSender(
     @Volatile private var served: Served? = null
     @Volatile private var running = false
 
-    suspend fun connect(address: InetAddress) = withContext(Dispatchers.IO) {
+    suspend fun connect(transport: MoveTransport) = withContext(Dispatchers.IO) {
         try {
             prefs.pin()
-            val opened = link.openSockets(channels + 1, address)
+            val opened = transport.open(channels + 1)
             sockets = opened
             val identity = MoveWire.identity()
             val controlTls = MoveWire.connect(opened[0], server = false, identity = identity)
@@ -89,7 +87,7 @@ internal class MoveSender(
                 check(MoveWire.channel(tls, MOVE_DATA)) { "数据通道类型不符" }
                 MoveChannel(tls)
             }
-            confirm(MoveWire.code(controlTls))
+            confirm(MoveWire.code(controlTls, token))
             controlChannel.timeout(CONTROL_TIMEOUT)
             controlChannel.send("HELLO $MOVE_VERSION $token $channels")
             val hello = controlChannel.line.fields()
@@ -269,14 +267,13 @@ internal class MoveReceiver(
     private val engine: MoveEngine,
     private val staging: MoveStaging,
     private val prefs: MovePrefs,
-    private val link: MoveLink,
     private val token: String,
     private val channels: Int,
     private val sink: MoveSink,
     private val confirm: suspend (String) -> Unit,
     private val onStarted: () -> Unit,
 ) {
-    suspend fun run(address: InetAddress) = withContext(Dispatchers.IO) {
+    suspend fun run(transport: MoveTransport) = withContext(Dispatchers.IO) {
         coroutineScope {
             var sockets: List<Socket> = emptyList()
             var installer: kotlinx.coroutines.Job? = null
@@ -286,7 +283,7 @@ internal class MoveReceiver(
             var total = 0
             try {
                 prefs.pin()
-                sockets = link.openSockets(channels + 1, address)
+                sockets = transport.open(channels + 1)
                 val identity = MoveWire.identity()
                 val controlTls = MoveWire.connect(sockets[0], server = true, identity = identity)
                 check(MoveWire.channel(controlTls, MOVE_CONTROL)) { "控制通道类型不符" }
@@ -296,7 +293,7 @@ internal class MoveReceiver(
                     check(MoveWire.channel(tls, MOVE_DATA)) { "数据通道类型不符" }
                     MoveChannel(tls)
                 }
-                confirm(MoveWire.code(controlTls))
+                confirm(MoveWire.code(controlTls, token))
 
                 val hello = control.line.fields()
                 check(hello.size == 4 && hello[0] == "HELLO" && hello[1].toInt() == MOVE_VERSION) { "两台手机版本不一致" }

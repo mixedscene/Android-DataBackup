@@ -34,6 +34,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -69,16 +70,17 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.EOFException
 import java.io.File
-import java.util.Date
 import java.net.ConnectException
 import java.net.InetAddress
 import java.net.SocketTimeoutException
+import java.util.Date
 import javax.inject.Inject
 
 @AndroidEntryPoint
 class MoveActivity : ComponentActivity() {
     private companion object {
         const val CHANNELS = 4
+        const val DEFAULT_OWNER_ADDRESS = "192.168.49.1"
     }
 
     private enum class Phase { Role, Pairing, Select, Running, Result }
@@ -88,6 +90,7 @@ class MoveActivity : ComponentActivity() {
     private val staging by lazy { MoveStaging(this) }
 
     private var link: MoveLink? = null
+    private var manual: MoveManual? = null
     private var sender: MoveSender? = null
     private var job: Job? = null
     private var approval: CompletableDeferred<Unit>? = null
@@ -98,6 +101,11 @@ class MoveActivity : ComponentActivity() {
     private var status by mutableStateOf("两台手机都需已 Root 并安装同一版本。")
     private var prompt by mutableStateOf<String?>(null)
     private var qr by mutableStateOf<Bitmap?>(null)
+    private var invite by mutableStateOf<MoveInvite?>(null)
+    private var ownerAddress by mutableStateOf("")
+    private var manualOpen by mutableStateOf(false)
+    private var manualToken by mutableStateOf("")
+    private var manualAddress by mutableStateOf(DEFAULT_OWNER_ADDRESS)
     private var apps by mutableStateOf(emptyList<PackageEntity>())
     private val selected = mutableStateListOf<String>()
     private var keepData by mutableStateOf(true)
@@ -135,11 +143,11 @@ class MoveActivity : ComponentActivity() {
             status = "已取消扫码"
             return@registerForActivityResult
         }
-        val invite = runCatching { MoveInvite.decode(contents) }.getOrElse {
+        val parsed = runCatching { MoveInvite.decode(contents) }.getOrElse {
             status = it.message ?: "二维码无效"
             return@registerForActivityResult
         }
-        join(invite)
+        join(parsed)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -186,6 +194,7 @@ class MoveActivity : ComponentActivity() {
             is SocketTimeoutException -> "等待对方超时，请重新配对"
             is EOFException -> "连接已断开，请重新配对"
             is ConnectException -> "无法连接对方，请确认两台手机靠近并开启 Wi-Fi"
+            is javax.net.ssl.SSLException -> "加密通道建立失败，请重新配对"
             else -> error.message ?: "传输中断"
         }
         return "$side：$reason（${error.javaClass.simpleName}）"
@@ -216,10 +225,20 @@ class MoveActivity : ComponentActivity() {
                 Phase.Pairing -> {
                     if (isOld) {
                         Button(modifier = Modifier.fillMaxWidth(), onClick = { scan() }) { Text("扫描新手机的二维码") }
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { manualOpen = true }) {
+                            Text("手动输入配对信息")
+                        }
+                        OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { openWifiSettings() }) {
+                            Text("打开系统 Wi‑Fi 设置")
+                        }
                     } else {
                         qr?.let {
                             Image(bitmap = it.asImageBitmap(), contentDescription = "配对二维码", modifier = Modifier.size(260.dp))
                         }
+                        invite?.let {
+                            Text("网络名称：${it.ssid}\n密码：${it.passphrase}\n新机地址：$ownerAddress\n配对码：${it.token}")
+                        }
+                        Text("无法扫码时：让旧手机在系统 Wi‑Fi 中连接上面的网络，再点“手动输入配对信息”。")
                     }
                     OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { reset("已取消配对") }) { Text("取消") }
                 }
@@ -274,6 +293,31 @@ class MoveActivity : ComponentActivity() {
                 }
             }
         }
+        if (manualOpen) {
+            AlertDialog(
+                onDismissRequest = { manualOpen = false },
+                title = { Text("手动连接") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("先在系统 Wi‑Fi 中连接新手机显示的网络，再填写新手机屏幕上的配对码和地址。")
+                        OutlinedTextField(
+                            value = manualToken,
+                            onValueChange = { manualToken = it },
+                            label = { Text("配对码") },
+                            singleLine = true,
+                        )
+                        OutlinedTextField(
+                            value = manualAddress,
+                            onValueChange = { manualAddress = it },
+                            label = { Text("新机地址") },
+                            singleLine = true,
+                        )
+                    }
+                },
+                confirmButton = { TextButton(onClick = { joinManual(manualToken, manualAddress) }) { Text("连接") } },
+                dismissButton = { TextButton(onClick = { manualOpen = false }) { Text("取消") } },
+            )
+        }
         crash?.let { text ->
             AlertDialog(
                 onDismissRequest = { crash = null },
@@ -293,6 +337,12 @@ class MoveActivity : ComponentActivity() {
         }
     }
 
+    private fun openWifiSettings() {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Intent(Settings.Panel.ACTION_WIFI)
+        else Intent(Settings.ACTION_WIFI_SETTINGS)
+        runCatching { startActivity(intent) }.onFailure { status = "无法打开系统 Wi‑Fi 设置" }
+    }
+
     private fun pickRole(old: Boolean) {
         isOld = old
         val missing = requiredPermissions().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
@@ -302,10 +352,9 @@ class MoveActivity : ComponentActivity() {
     private fun newLink(owner: Boolean, onInvite: (MoveInvite) -> Unit, onFormed: (InetAddress) -> Unit): Boolean {
         runCatching { link?.close() }
         link = null
-        val created = runCatching {
+        val instance = runCatching {
             MoveLink(this, owner = owner, onInvite = onInvite, onFormed = onFormed, onFail = { reset(it) }, onStatus = { status = it })
-        }
-        val instance = created.getOrNull()
+        }.getOrNull()
         if (instance == null) {
             status = "此手机不支持 Wi-Fi Direct，无法使用手机搬家"
             phase = Phase.Role
@@ -319,15 +368,19 @@ class MoveActivity : ComponentActivity() {
         crash = null
         phase = Phase.Pairing
         if (isOld) {
-            status = "点击按钮扫描新手机上的二维码"
+            status = "点击按钮扫描新手机上的二维码；无法扫码时使用手动连接"
             return
         }
         status = "正在创建直连并生成二维码…"
         if (!newLink(owner = true, onInvite = {
                 token = it.token
+                invite = it
                 qr = qrBitmap(it.encode())
-                status = "请用旧手机扫描二维码"
-            }, onFormed = { startNewSession(it) })) return
+                status = "请用旧手机扫描二维码；无法扫码时用下方的手动连接"
+            }, onFormed = { address ->
+                ownerAddress = address.hostAddress.orEmpty()
+                startNewSession(MoveTransport { link!!.openSockets(it, address) })
+            })) return
         runCatching { link?.start() }.onFailure { reset(it.message ?: "无法启动 Wi-Fi 直连") }
     }
 
@@ -338,14 +391,46 @@ class MoveActivity : ComponentActivity() {
         )
     }
 
-    private fun join(invite: MoveInvite) {
-        token = invite.token
+    private fun stopSession() {
+        job?.cancel()
+        job = null
+        approval?.cancel()
+        approval = null
+        prompt = null
+        runCatching { sender?.close() }
+        sender = null
+        runCatching { link?.close() }
+        link = null
+        runCatching { manual?.close() }
+        manual = null
+    }
+
+    private fun join(parsed: MoveInvite) {
+        stopSession()
+        token = parsed.token
         status = "正在连接新手机…"
-        if (!newLink(owner = false, onInvite = {}, onFormed = { startOldSession(it) })) return
+        if (!newLink(owner = false, onInvite = {}, onFormed = { address ->
+                startOldSession(MoveTransport { link!!.openSockets(it, address) })
+            })) return
         runCatching {
             link?.start()
-            link?.join(invite)
+            link?.join(parsed)
         }.onFailure { reset(it.message ?: "无法连接新手机") }
+    }
+
+    private fun joinManual(tokenText: String, addressText: String) {
+        val value = tokenText.trim()
+        val parsed = runCatching { InetAddress.getByName(addressText.trim()) }.getOrNull()
+        if (value.length !in 4..12 || !value.all { it.isDigit() } || parsed == null) {
+            status = "配对码或地址格式不正确"
+            return
+        }
+        token = value
+        manualOpen = false
+        stopSession()
+        manual = MoveManual(parsed)
+        status = "正在连接新手机…"
+        startOldSession(MoveTransport { manual!!.open(it) })
     }
 
     private fun qrBitmap(text: String): Bitmap {
@@ -371,15 +456,14 @@ class MoveActivity : ComponentActivity() {
         }
     }
 
-    private fun startOldSession(address: InetAddress) {
-        val active = link ?: return
+    private fun startOldSession(transport: MoveTransport) {
         status = "正在建立加密通道…"
-        val session = MoveSender(engine, staging, prefs, active, token, CHANNELS, sink, ::confirm)
+        val session = MoveSender(engine, staging, prefs, token, CHANNELS, sink, ::confirm)
         sender = session
         job = lifecycleScope.launch {
             try {
                 runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }
-                session.connect(address)
+                session.connect(transport)
                 val installed = withContext(Dispatchers.IO) { engine.installedApps() }
                 check(installed.isNotEmpty()) { "旧手机上没有可迁移的应用" }
                 apps = installed
@@ -397,15 +481,14 @@ class MoveActivity : ComponentActivity() {
         }
     }
 
-    private fun startNewSession(address: InetAddress) {
-        val active = link ?: return
+    private fun startNewSession(transport: MoveTransport) {
         status = "等待旧手机扫码连接…"
         job = lifecycleScope.launch {
             try {
                 runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }
-                MoveReceiver(engine, staging, prefs, active, token, CHANNELS, sink, ::confirm) {
+                MoveReceiver(engine, staging, prefs, token, CHANNELS, sink, ::confirm) {
                     runOnUiThread { phase = Phase.Running }
-                }.run(address)
+                }.run(transport)
                 phase = Phase.Result
                 status = "搬家完成"
             } catch (e: TimeoutCancellationException) {
@@ -443,17 +526,12 @@ class MoveActivity : ComponentActivity() {
     }
 
     private fun reset(message: String, blocking: Boolean = false) {
-        job?.cancel()
-        job = null
-        approval?.cancel()
-        approval = null
-        prompt = null
-        runCatching { sender?.close() }
-        sender = null
-        runCatching { link?.close() }
-        link = null
+        manualOpen = false
+        stopSession()
         phase = Phase.Role
         qr = null
+        invite = null
+        ownerAddress = ""
         apps = emptyList()
         selected.clear()
         results = emptyList()

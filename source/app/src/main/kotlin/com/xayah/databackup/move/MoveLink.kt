@@ -14,7 +14,6 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import java.io.Closeable
-import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -57,6 +56,7 @@ internal class MoveLink(
     })
     private val handler = Handler(Looper.getMainLooper())
     private val sockets = CopyOnWriteArrayList<Socket>()
+    private var listener: ServerSocket? = null
     private var registered = false
     private var joining = false
     private var formed = false
@@ -365,31 +365,17 @@ internal class MoveLink(
         check(!closed) { "已取消" }
         val target = InetSocketAddress(address, MOVE_PORT)
         sessionStarted = true
-        if (!owner) {
-            return List(count) {
-                var attempt = 0
-                var socket: Socket
-                while (true) {
-                    socket = Socket()
-                    socket.tcpNoDelay = true
-                    try {
-                        socket.connect(target, 5000)
-                        break
-                    } catch (e: IOException) {
-                        runCatching { socket.close() }
-                        // The new phone may still be binding its listener right after showing the code.
-                        if (++attempt >= 120 || closed) throw e
-                        Thread.sleep(1000)
-                    }
-                }
-                sockets += socket
-                socket
-            }
-        }
+        if (!owner) return MoveWire.connectSockets(address, count, sockets) { !closed }
         val server = ServerSocket()
+        listener = server
         try {
             server.reuseAddress = true
-            server.bind(target, count)
+            try {
+                server.bind(InetSocketAddress(address, MOVE_PORT), count)
+            } catch (e: java.net.BindException) {
+                // Some phones report an owner address that cannot be bound locally.
+                server.bind(InetSocketAddress(MOVE_PORT), count)
+            }
             // The old phone may take a while to scan and confirm the code.
             server.soTimeout = 600_000
             return List(count) {
@@ -399,7 +385,8 @@ internal class MoveLink(
                 socket
             }
         } finally {
-            server.close()
+            runCatching { server.close() }
+            listener = null
         }
     }
 
@@ -410,6 +397,8 @@ internal class MoveLink(
         handler.removeCallbacks(retryTask)
         handler.removeCallbacks(pollTask)
         retryPending = false
+        runCatching { listener?.close() }
+        listener = null
         sockets.forEach { runCatching { it.close() } }
         sockets.clear()
         if (registered) runCatching { context.unregisterReceiver(events) }

@@ -110,7 +110,7 @@ class MoveWireTest {
         val worker = Executors.newSingleThreadExecutor()
         try {
             ServerSocket(0, 4, InetAddress.getLoopbackAddress()).use { listener ->
-                val server = worker.submit<Boolean> {
+                val server = worker.submit<String> {
                     val sockets = List(3) { listener.accept() }
                     val identity = MoveWire.identity()
                     val controlTls = MoveWire.connect(sockets[0], true, identity)
@@ -132,8 +132,9 @@ class MoveWireTest {
                     assertEquals(listOf("ACK", "0"), control.line.fields())
                     assertEquals("FIN", control.line.fields()[0])
                     control.out.line("BYE")
+                    val code = MoveWire.code(controlTls, "123456")
                     sockets.forEach { it.close() }
-                    true
+                    code
                 }
                 val sockets = List(3) { Socket(listener.inetAddress, listener.localPort) }
                 val identity = MoveWire.identity()
@@ -161,9 +162,11 @@ class MoveWireTest {
                 control.out.line("ACK 0")
                 control.out.line("FIN")
                 assertEquals("BYE", control.line.fields()[0])
+                val clientCode = MoveWire.code(controlTls, "123456")
                 // Close the client side before waiting, otherwise the server's TLS close can block.
                 sockets.forEach { it.close() }
-                assertTrue(server.get(10, TimeUnit.SECONDS))
+                assertEquals(clientCode, server.get(10, TimeUnit.SECONDS))
+                assertEquals(19, clientCode.length)
             }
         } finally {
             worker.shutdownNow()

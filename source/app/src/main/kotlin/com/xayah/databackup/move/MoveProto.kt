@@ -6,6 +6,8 @@ import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
@@ -169,40 +171,47 @@ internal object MoveWire {
     fun connect(raw: Socket, server: Boolean, identity: HeldCertificate): SSLSocket {
         val keys = HandshakeCertificates.Builder().heldCertificate(identity).build()
         val peer = object : X509TrustManager {
-            override fun getAcceptedIssuers() = emptyArray<X509Certificate>()
+            // An empty issuer list makes some phones send no certificate at all.
+            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf(identity.certificate())
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = checkPeer(chain)
             override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) = checkPeer(chain)
             private fun checkPeer(chain: Array<X509Certificate>) {
-                require(chain.size == 1)
-                chain.single().verify(chain.single().publicKey)
+                require(chain.isNotEmpty() && chain.size <= 3) { "证书链异常" }
+                for (index in 0 until chain.size - 1) chain[index].verify(chain[index + 1].publicKey)
+                val leaf = chain.first()
+                if (leaf.issuerX500Principal == leaf.subjectX500Principal) leaf.verify(leaf.publicKey)
             }
         }
         val ctx = SSLContext.getInstance("TLS")
         ctx.init(arrayOf(keys.keyManager), arrayOf(peer), null)
         val tls = ctx.socketFactory.createSocket(raw, raw.inetAddress.hostAddress, raw.port, true) as SSLSocket
         tls.useClientMode = !server
-        if (server) tls.needClientAuth = true
+        // Mutual TLS is not required: the pairing token and the on-screen code authenticate the peer,
+        // and client certificates are the part most vendor TLS stacks reject.
         tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
         tls.tcpNoDelay = true
-        tls.soTimeout = 20000
+        tls.soTimeout = 30000
         tls.startHandshake()
         // Callers set their own deadline on the control channel; data channels idle between apps.
         tls.soTimeout = 0
         return tls
     }
 
-    fun code(tls: SSLSocket): String {
+    /** Both sides derive the same code from the pairing token and the group owner's certificate. */
+    fun code(tls: SSLSocket, token: String): String {
         val session = tls.session
-        val pair = listOf(checkNotNull(session.localCertificates).first(), session.peerCertificates.first())
+        val owner = if (tls.useClientMode) session.peerCertificates.firstOrNull() else session.localCertificates?.firstOrNull()
+        require(owner != null) { "未取得对端证书" }
         val hash = MessageDigest.getInstance("SHA-256")
-        (if (tls.useClientMode) pair else pair.reversed()).forEach { hash.update(it.encoded) }
+        hash.update(token.toByteArray(Charsets.UTF_8))
+        hash.update(owner.encoded)
         return hash.digest().take(8).joinToString("") { "%02X".format(it) }.chunked(4).joinToString(" ")
     }
 
     fun channel(tls: SSLSocket, type: Byte): Boolean {
         val out = DataOutputStream(tls.outputStream)
         val input = DataInputStream(tls.inputStream)
-        tls.soTimeout = 20000
+        tls.soTimeout = 30000
         try {
             if (tls.useClientMode) {
                 out.writeByte(type.toInt())
@@ -233,6 +242,29 @@ internal object MoveWire {
         }
         out.write(digest.digest())
         out.flush()
+    }
+
+    /** Connects plain sockets to the group owner, retrying while its listener is not up yet. */
+    fun connectSockets(address: InetAddress, count: Int, sockets: MutableList<Socket>, alive: () -> Boolean): List<Socket> {
+        val target = InetSocketAddress(address, MOVE_PORT)
+        return List(count) {
+            var attempt = 0
+            var socket: Socket
+            while (true) {
+                socket = Socket()
+                socket.tcpNoDelay = true
+                try {
+                    socket.connect(target, 5000)
+                    break
+                } catch (e: java.io.IOException) {
+                    runCatching { socket.close() }
+                    if (++attempt >= 120 || !alive()) throw e
+                    Thread.sleep(1000)
+                }
+            }
+            sockets += socket
+            socket
+        }
     }
 
     fun receiveRange(input: DataInputStream, target: RandomAccessFile, offset: Long, length: Long, tick: (Long) -> Unit): Boolean {

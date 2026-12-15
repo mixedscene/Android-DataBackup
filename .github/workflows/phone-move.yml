@@ -28,20 +28,32 @@ jobs:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;25.2.9519653 cmake;3.22.1'
       - name: Test transfer
         working-directory: source
-        run: |
-          args=(--console=plain --max-workers=2 ':app:testArm64-v8aFossDebugUnitTest' --tests 'com.xayah.databackup.move.MoveWireTest')
-          log="$RUNNER_TEMP/gradle.log"
-          if ! bash gradlew "${args[@]}" 2>&1 | tee "$log"; then
-            grep -Eq 'Could not (GET|HEAD).*https://|Received status code (429|50[0234])|Read timed out|Connection timed out' "$log" || exit 1
-            grep -Eq 'MoveWireTest .*FAILED|^e: ' "$log" && exit 1
-            sleep 10
-            bash gradlew "${args[@]}" 2>&1 | tee "$log"
-          fi
         shell: bash
+        run: |
+          log="$RUNNER_TEMP/gradle.log"
+          args=(--console=plain --max-workers=2 ':app:testArm64-v8aFossDebugUnitTest' --tests 'com.xayah.databackup.move.MoveWireTest')
+          for attempt in 1 2 3; do
+            if bash gradlew "${args[@]}" 2>&1 | tee "$log"; then exit 0; fi
+            if grep -Eq 'MoveWireTest .*FAILED|^e: |Compilation error' "$log"; then exit 1; fi
+            if ! grep -Eq 'Could not (GET|HEAD)|Received status code (403|429|50[0234])|Read timed out|Connection (timed out|reset)|Temporary failure in name resolution' "$log"; then exit 1; fi
+            echo "Dependency download failed on attempt $attempt, retrying."
+            sleep $((attempt * 30))
+          done
+          exit 1
       - name: Build trial APK
         working-directory: source
-        run: bash gradlew --console=plain --max-workers=2 ':app:assembleArm64-v8aFossDebug' 2>&1 | tee "$RUNNER_TEMP/gradle.log"
         shell: bash
+        run: |
+          log="$RUNNER_TEMP/gradle.log"
+          args=(--console=plain --max-workers=2 ':app:assembleArm64-v8aFossDebug')
+          for attempt in 1 2 3; do
+            if bash gradlew "${args[@]}" 2>&1 | tee "$log"; then exit 0; fi
+            if grep -Eq '^e: |Compilation error' "$log"; then exit 1; fi
+            if ! grep -Eq 'Could not (GET|HEAD)|Received status code (403|429|50[0234])|Read timed out|Connection (timed out|reset)|Temporary failure in name resolution' "$log"; then exit 1; fi
+            echo "Dependency download failed on attempt $attempt, retrying."
+            sleep $((attempt * 30))
+          done
+          exit 1
       - name: Annotate build errors
         if: failure()
         run: |

@@ -66,7 +66,7 @@ jobs:
               errors = [s for s in lines if re.search(r'^e: |: error: |^ERROR: |MoveWireTest .*FAILED|^ +(?:java|org|javax)\..*(?:Exception|Error)|Could not (GET|HEAD)|Received status code|timed out', s)]
               why = next((i for i, s in enumerate(lines) if s.startswith('* What went wrong:')), None)
               details = lines[why+1:why+8] if why is not None else lines[-12:]
-              for line in list(dict.fromkeys(errors[:6] + details))[:9]:
+              for line in list(dict.fromkeys(errors[:20] + details))[:24]:
                   line = line.replace(os.environ['GITHUB_WORKSPACE'] + '/', '').replace('%', '%25')
                   print('::error title=Gradle::' + line[:450])
           PY

@@ -172,7 +172,7 @@ internal object MoveWire {
         val keys = HandshakeCertificates.Builder().heldCertificate(identity).build()
         val peer = object : X509TrustManager {
             // An empty issuer list makes some phones send no certificate at all.
-            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf(identity.certificate())
+            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf(identity.certificate)
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = checkPeer(chain)
             override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) = checkPeer(chain)
             private fun checkPeer(chain: Array<X509Certificate>) {

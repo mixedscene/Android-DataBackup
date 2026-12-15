@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.format.Formatter
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -25,6 +26,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -64,6 +67,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.EOFException
+import java.io.File
+import java.util.Date
 import java.net.ConnectException
 import java.net.InetAddress
 import java.net.SocketTimeoutException
@@ -100,6 +105,8 @@ class MoveActivity : ComponentActivity() {
     private var total by mutableIntStateOf(0)
     private var bytes by mutableLongStateOf(0L)
     private var speed by mutableLongStateOf(0L)
+    private var crash by mutableStateOf<String?>(null)
+    private var crashHandler: Thread.UncaughtExceptionHandler? = null
 
     private val sink = object : MoveSink {
         override fun status(text: String) = runOnUiThread { this@MoveActivity.status = text }
@@ -135,11 +142,28 @@ class MoveActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        crashHandler = previous
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            runCatching {
+                File(getExternalFilesDir(null) ?: filesDir, "phonemove-crash.txt")
+                    .writeText("${Date()}\n${Log.getStackTraceString(error)}")
+            }
+            if (previous != null) previous.uncaughtException(thread, error)
+            else android.os.Process.killProcess(android.os.Process.myPid())
+        }
         super.onCreate(savedInstanceState)
+        runCatching {
+            val file = File(getExternalFilesDir(null) ?: filesDir, "phonemove-crash.txt")
+            if (file.isFile) {
+                crash = file.readText().take(6000)
+                file.delete()
+            }
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         lifecycleScope.launch {
-            prefs.restore()
-            withContext(Dispatchers.IO) { staging.clear() }
+            runCatching { prefs.restore() }
+            runCatching { withContext(Dispatchers.IO) { staging.clear() } }
         }
         setContent { MaterialTheme { Surface(Modifier.fillMaxSize()) { Page() } } }
     }
@@ -245,6 +269,14 @@ class MoveActivity : ComponentActivity() {
                 }
             }
         }
+        crash?.let { text ->
+            AlertDialog(
+                onDismissRequest = { crash = null },
+                title = { Text("上次崩溃信息") },
+                text = { Text(text, Modifier.verticalScroll(rememberScrollState())) },
+                confirmButton = { TextButton(onClick = { crash = null }) { Text("关闭") } },
+            )
+        }
         prompt?.let { message ->
             AlertDialog(
                 onDismissRequest = { approval?.cancel() },
@@ -263,7 +295,7 @@ class MoveActivity : ComponentActivity() {
     }
 
     private fun newLink(owner: Boolean, onInvite: (MoveInvite) -> Unit, onFormed: (InetAddress) -> Unit): Boolean {
-        link?.close()
+        runCatching { link?.close() }
         link = null
         val created = runCatching {
             MoveLink(this, owner = owner, onInvite = onInvite, onFormed = onFormed, onFail = { reset(it) })
@@ -279,6 +311,7 @@ class MoveActivity : ComponentActivity() {
     }
 
     private fun startPairing() {
+        crash = null
         phase = Phase.Pairing
         if (isOld) {
             status = "点击按钮扫描新手机上的二维码"
@@ -290,7 +323,7 @@ class MoveActivity : ComponentActivity() {
                 qr = qrBitmap(it.encode())
                 status = "请用旧手机扫描二维码"
             }, onFormed = { startNewSession(it) })) return
-        link?.start()
+        runCatching { link?.start() }.onFailure { reset(it.message ?: "无法启动 Wi-Fi 直连") }
     }
 
     private fun scan() {
@@ -304,8 +337,10 @@ class MoveActivity : ComponentActivity() {
         token = invite.token
         status = "正在连接新手机…"
         if (!newLink(owner = false, onInvite = {}, onFormed = { startOldSession(it) })) return
-        link?.start()
-        link?.join(invite)
+        runCatching {
+            link?.start()
+            link?.join(invite)
+        }.onFailure { reset(it.message ?: "无法连接新手机") }
     }
 
     private fun qrBitmap(text: String): Bitmap {
@@ -402,9 +437,9 @@ class MoveActivity : ComponentActivity() {
         approval?.cancel()
         approval = null
         prompt = null
-        sender?.close()
+        runCatching { sender?.close() }
         sender = null
-        link?.close()
+        runCatching { link?.close() }
         link = null
         phase = Phase.Role
         qr = null
@@ -417,18 +452,22 @@ class MoveActivity : ComponentActivity() {
         speed = 0L
         if (message.isNotEmpty()) status = message
         if (blocking) {
-            runBlocking { prefs.restore() }
-            staging.clear()
+            runCatching {
+                runBlocking { prefs.restore() }
+                staging.clear()
+            }
         } else {
             lifecycleScope.launch {
-                prefs.restore()
-                withContext(Dispatchers.IO) { staging.clear() }
+                runCatching { prefs.restore() }
+                runCatching { withContext(Dispatchers.IO) { staging.clear() } }
             }
         }
     }
 
     override fun onDestroy() {
         reset("", blocking = true)
+        crashHandler?.let { Thread.setDefaultUncaughtExceptionHandler(it) }
+        crashHandler = null
         super.onDestroy()
     }
 }

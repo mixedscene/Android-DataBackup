@@ -1,7 +1,6 @@
 package com.xayah.databackup.move
 
 import android.content.Context
-import android.os.Build
 import com.xayah.core.data.repository.AppsRepo
 import com.xayah.core.data.repository.PackageRepository
 import com.xayah.core.database.dao.TaskDao
@@ -125,11 +124,6 @@ internal class MoveEngine @Inject constructor(
         return MoveApp(index, entity.packageName, entity.packageInfo.versionCode, data, parts, packMeta(gson.toJson(entity)))
     }
 
-    private fun installedVersion(packageName: String): Long = runCatching {
-        val info = context.packageManager.getPackageInfo(packageName, 0)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
-    }.getOrDefault(-1L)
-
     suspend fun install(app: MoveApp, dir: File): String {
         val entity = gson.fromJson<PackageEntity?>(unpackMeta(app.meta), PackageEntity::class.java)
             ?: throw IllegalStateException("元数据为空")
@@ -145,8 +139,14 @@ internal class MoveEngine @Inject constructor(
         val detail = newDetail(OpType.RESTORE, dir, entity)
 
         entity.indexInfo.compressionType = compressionOf(app.apk.name)
-        check(restore.restoreApk(0, entity, detail, dir.path).code == 0) { "安装失败" }
-        check(installedVersion(app.pkg) == app.versionCode) { "安装后版本与旧手机不一致" }
+        var installed = restore.restoreApk(0, entity, detail, dir.path)
+        var removed = true
+        if (installed.code != 0 && root.queryInstalled(app.pkg, 0)) {
+            // A package already present with another signature cannot be replaced in place.
+            removed = Pm.uninstall(0, app.pkg).code == 0
+            installed = restore.restoreApk(0, entity, detail, dir.path)
+        }
+        check(installed.code == 0) { if (removed) "安装失败" else "安装失败，且无法卸载新机上原有的同名应用" }
         // Overwrite install keeps the old data directory; drop it before writing migrated data.
         check(Pm.clear(0, app.pkg).code == 0) { "无法清空新机上的旧数据" }
         if (!app.keepData) return "已安装并清空原有数据"

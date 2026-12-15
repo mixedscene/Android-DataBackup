@@ -56,6 +56,16 @@ object Pm {
         )
     }
 
+    suspend fun uninstall(userId: Int, packageName: String): ShellResult = run {
+        // pm uninstall --user "$userId" "$packageName"
+        execute(
+            "uninstall",
+            "--user",
+            "$QUOTE$userId$QUOTE",
+            "$QUOTE$packageName$QUOTE",
+        )
+    }
+
     object Install {
         suspend fun create(userId: Int): ShellResult = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             // pm install-create --user "$userId" -t | grep -E -o '[0-9]+'

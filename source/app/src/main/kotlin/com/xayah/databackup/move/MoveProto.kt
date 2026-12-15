@@ -202,12 +202,17 @@ internal object MoveWire {
     fun channel(tls: SSLSocket, type: Byte): Boolean {
         val out = DataOutputStream(tls.outputStream)
         val input = DataInputStream(tls.inputStream)
-        if (tls.useClientMode) {
-            out.writeByte(type.toInt())
-            out.flush()
-            return true
+        tls.soTimeout = 20000
+        try {
+            if (tls.useClientMode) {
+                out.writeByte(type.toInt())
+                out.flush()
+                return true
+            }
+            return input.readUnsignedByte() == type.toInt()
+        } finally {
+            tls.soTimeout = 0
         }
-        return input.readUnsignedByte() == type.toInt()
     }
 
     fun sendRange(out: DataOutputStream, file: File, offset: Long, length: Long) {

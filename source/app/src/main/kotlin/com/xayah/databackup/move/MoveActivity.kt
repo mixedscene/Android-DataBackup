@@ -62,6 +62,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -179,11 +180,15 @@ class MoveActivity : ComponentActivity() {
         if (isOld) add(Manifest.permission.CAMERA)
     }
 
-    private fun describe(error: Throwable): String = when (error) {
-        is SocketTimeoutException -> "等待对方超时，请重新配对"
-        is EOFException -> "连接已断开，请重新配对"
-        is ConnectException -> "无法连接对方，请确认两台手机靠近并开启 Wi-Fi"
-        else -> error.message ?: "传输中断"
+    private fun describe(error: Throwable): String {
+        val side = if (isOld) "旧手机" else "新手机"
+        val reason = when (error) {
+            is SocketTimeoutException -> "等待对方超时，请重新配对"
+            is EOFException -> "连接已断开，请重新配对"
+            is ConnectException -> "无法连接对方，请确认两台手机靠近并开启 Wi-Fi"
+            else -> error.message ?: "传输中断"
+        }
+        return "$side：$reason（${error.javaClass.simpleName}）"
     }
 
     @Composable
@@ -298,7 +303,7 @@ class MoveActivity : ComponentActivity() {
         runCatching { link?.close() }
         link = null
         val created = runCatching {
-            MoveLink(this, owner = owner, onInvite = onInvite, onFormed = onFormed, onFail = { reset(it) })
+            MoveLink(this, owner = owner, onInvite = onInvite, onFormed = onFormed, onFail = { reset(it) }, onStatus = { status = it })
         }
         val instance = created.getOrNull()
         if (instance == null) {
@@ -382,6 +387,8 @@ class MoveActivity : ComponentActivity() {
                 selected.addAll(installed.map { it.packageName })
                 phase = Phase.Select
                 status = "选择要迁移的应用"
+            } catch (e: TimeoutCancellationException) {
+                reset("等待确认超时，请重新配对")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -401,6 +408,8 @@ class MoveActivity : ComponentActivity() {
                 }.run(address)
                 phase = Phase.Result
                 status = "搬家完成"
+            } catch (e: TimeoutCancellationException) {
+                reset("等待确认超时，请重新配对")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -423,6 +432,8 @@ class MoveActivity : ComponentActivity() {
                 session.send(chosen, keepData)
                 phase = Phase.Result
                 status = "搬家完成"
+            } catch (e: TimeoutCancellationException) {
+                reset("等待确认超时，请重新配对")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

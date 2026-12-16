@@ -82,6 +82,7 @@ class MoveActivity : ComponentActivity() {
     private companion object {
         const val CHANNELS = 6
         const val DEFAULT_OWNER_ADDRESS = "192.168.49.1"
+        val IPV4 = Regex("""\d{1,3}(\.\d{1,3}){3}""")
     }
 
     private enum class Phase { Role, Pairing, Select, Running, Result }
@@ -244,7 +245,8 @@ class MoveActivity : ComponentActivity() {
                         }
                         invite?.let {
                             if (it.mode == "hotspot") {
-                                Text("热点名称：${it.ssid}\n密码：${it.passphrase}\n配对码：${it.token}")
+                                Text("热点名称：${it.ssid}\n密码：${it.passphrase}\n配对码：${it.token}" +
+                                    if (it.mac.isNotEmpty()) "\n新机地址：${it.mac}" else "")
                             } else {
                                 Text("网络名称：${it.ssid}\n密码：${it.passphrase}\n新机地址：$ownerAddress\n配对码：${it.token}")
                             }
@@ -404,7 +406,7 @@ class MoveActivity : ComponentActivity() {
             return false
         }
         token = (100000 + Random.nextInt(900000)).toString()
-        val wired = MoveInvite(hs.ssid.ifEmpty { ssid }, hs.pass.ifEmpty { pass }, "", token, "hotspot")
+        val wired = MoveInvite(hs.ssid.ifEmpty { ssid }, hs.pass.ifEmpty { pass }, hs.addr, token, "hotspot")
         invite = wired
         qr = qrBitmap(wired.encode())
         status = "$label 已开启，请用旧手机扫码"
@@ -438,7 +440,7 @@ class MoveActivity : ComponentActivity() {
         )
     }
 
-    private fun stopSession() {
+    private fun stopSession(blocking: Boolean = false) {
         job?.cancel()
         job = null
         runCatching { sender?.close() }
@@ -452,8 +454,11 @@ class MoveActivity : ComponentActivity() {
         pendingHotspot = null
         val hs = hotspot
         hotspot = null
-        // Stop synchronously so a late `stop-softap` can never tear down the next session's hotspot.
-        if (hs != null) runCatching { runBlocking { hs.close() } }
+        // The owner guard in MoveHotspot keeps a late stop from tearing down the next session's hotspot.
+        if (hs != null) {
+            if (blocking) runCatching { runBlocking { hs.close() } }
+            else lifecycleScope.launch { runCatching { hs.close() } }
+        }
     }
 
     private fun join(parsed: MoveInvite) {
@@ -486,16 +491,28 @@ class MoveActivity : ComponentActivity() {
             val hs = MoveHotspot(this@MoveActivity)
             hotspot = hs
             runCatching { hs.connect(wired.ssid, wired.passphrase) }
-            val address = awaitGateway(hs)
+            val address = awaitHotspotAddress(hs, wired)
             if (!isActive) return@launch
             if (address != null) {
                 pendingHotspot = null
                 job = null
                 startOldHotspotSession(address)
             } else {
-                status = "无法自动连接热点。请在系统 Wi‑Fi 中连接 ${wired.ssid}（密码 ${wired.passphrase}），连上后点“已连接热点，继续”"
+                status = "已连接热点但未获取到 IP（DHCP 失败）。可在系统 Wi‑Fi 中手动连接 ${wired.ssid}（密码 ${wired.passphrase}）后点“已连接热点，继续”"
             }
         }
+    }
+
+    /** The new phone publishes its address; only fall back to the gateway for older QR codes. */
+    private suspend fun awaitHotspotAddress(hs: MoveHotspot, wired: MoveInvite): InetAddress? {
+        val server = wired.mac.takeIf { IPV4.matches(it) }?.let { runCatching { InetAddress.getByName(it) }.getOrNull() }
+        if (server == null) return awaitGateway(hs)
+        repeat(40) {
+            if (!currentCoroutineContext().isActive) return null
+            if (hs.sameSubnet(server)) return server
+            delay(500)
+        }
+        return null
     }
 
     private suspend fun awaitGateway(hs: MoveHotspot): InetAddress? {
@@ -518,7 +535,7 @@ class MoveActivity : ComponentActivity() {
         job?.cancel()
         job = lifecycleScope.launch {
             val hs = hotspot ?: MoveHotspot(this@MoveActivity).also { hotspot = it }
-            val address = awaitGateway(hs)
+            val address = awaitHotspotAddress(hs, wired)
             if (!isActive) return@launch
             if (address != null) {
                 pendingHotspot = null
@@ -630,7 +647,7 @@ class MoveActivity : ComponentActivity() {
 
     private fun reset(message: String, blocking: Boolean = false) {
         manualOpen = false
-        stopSession()
+        stopSession(blocking)
         phase = Phase.Role
         qr = null
         invite = null

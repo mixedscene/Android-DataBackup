@@ -37,13 +37,27 @@ object Pm {
     }
 
     object Install {
+        private val SESSION = Regex("""\[(\d+)]""")
+
         suspend fun create(userId: Int): ShellResult {
-            val full = mutableListOf("install-create")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) full += "--bypass-low-target-sdk-block"
-            full += listOf("--user", "$QUOTE$userId$QUOTE", "-r", "-t", "-d", "|", "grep -E -o '[0-9]+'")
-            val result = execute(*full.toTypedArray())
-            if (result.code == 0 && result.outString.isNotBlank()) return result
-            return execute("install-create", "--user", "$QUOTE$userId$QUOTE", "-r", "-t", "-d", "|", "grep -E -o '[0-9]+'")
+            suspend fun attempt(withFlag: Boolean): ShellResult {
+                val args = mutableListOf("install-create")
+                if (withFlag) args += "--bypass-low-target-sdk-block"
+                args += listOf("--user", "$QUOTE$userId$QUOTE", "-r", "-t", "-d")
+                val result = execute(*args.toTypedArray())
+                val session = result.out.asReversed().firstNotNullOfOrNull { line ->
+                    SESSION.find(line)?.groupValues?.get(1)
+                        ?: line.trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+                }
+                if (result.code == 0 && session != null) {
+                    return ShellResult(0, result.input, listOf(session))
+                }
+                if (result.code == 0) return ShellResult(-1, result.input, result.out)
+                return result
+            }
+            val full = attempt(Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+            if (full.code == 0 || Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return full
+            return attempt(false)
         }
 
         suspend fun write(session: String, srcName: String, src: String): ShellResult = run {

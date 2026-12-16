@@ -21,12 +21,24 @@ import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.random.Random
 
-internal data class MoveInvite(val ssid: String, val passphrase: String, val mac: String, val token: String) {
-    fun encode(): String = listOf("PM1", ssid, passphrase, mac, token).joinToString("|")
+internal data class MoveInvite(
+    val ssid: String,
+    val passphrase: String,
+    val mac: String,
+    val token: String,
+    val mode: String = "p2p",
+) {
+    fun encode(): String = listOf("PM2", mode, ssid, passphrase, mac, token).joinToString("|")
 
     companion object {
         fun decode(text: String): MoveInvite {
             val fields = text.trim().split('|')
+            if (fields.size == 6 && fields[0] == "PM2") {
+                require(fields[5].length in 4..12 && fields[5].all { it.isDigit() }) { "配对令牌无效" }
+                require(fields[1] == "p2p" || fields[1] == "hotspot") { "未知的连接方式" }
+                require(fields[2].length <= 64 && fields[3].length <= 128 && fields[4].length <= 32) { "配对信息无效" }
+                return MoveInvite(fields[2], fields[3], fields[4], fields[5], fields[1])
+            }
             require(fields.size == 5 && fields[0] == "PM1") { "这不是手机搬家的配对二维码" }
             require(fields[4].length in 4..12 && fields[4].all { it.isDigit() }) { "配对令牌无效" }
             require(fields[1].length <= 64 && fields[2].length <= 128 && fields[3].length <= 32) { "配对信息无效" }

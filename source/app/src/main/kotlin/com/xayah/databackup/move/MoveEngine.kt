@@ -22,6 +22,7 @@ import com.xayah.core.util.command.BaseUtil
 import com.xayah.core.util.command.Pm
 import com.xayah.core.util.command.SELinux
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import javax.inject.Inject
 
@@ -140,34 +141,40 @@ internal class MoveEngine @Inject constructor(
 
         entity.indexInfo.compressionType = compressionOf(app.apk.name)
         var installed = restore.restoreApk(0, entity, detail, dir.path)
-        var removed = true
+        var removed = false
         val conflict = installed.code != 0 && root.queryInstalled(app.pkg, 0) &&
             (installed.outString.contains("UPDATE_INCOMPATIBLE", ignoreCase = true) ||
                 installed.outString.contains("INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES", ignoreCase = true))
         if (conflict) {
             // A package already present with another signature cannot be replaced in place.
-            removed = Pm.uninstall(0, app.pkg).code == 0
+            runCatching { Pm.uninstall(0, app.pkg) }.onFailure { if (it is CancellationException) throw it }
+            removed = runCatching { !root.queryInstalled(app.pkg, 0) }.onFailure {
+                if (it is CancellationException) throw it
+            }.getOrDefault(false)
             if (removed) installed = restore.restoreApk(0, entity, detail, dir.path)
         }
         check(installed.code == 0) {
             val why = installed.outString.replace('\n', ' ').trim().takeLast(240)
             when {
-                !removed -> "安装失败，且无法卸载新机上原有的同名应用${if (why.isEmpty()) "" else "：$why"}"
+                conflict && !removed -> "安装失败，且无法卸载新机上原有的同名应用${if (why.isEmpty()) "" else "：$why"}"
                 why.isEmpty() -> "安装失败"
                 else -> "安装失败：$why"
             }
         }
         // Overwrite install keeps the old data directory; drop it before writing migrated data.
-        check(Pm.clear(0, app.pkg).code == 0) { "无法清空新机上的旧数据" }
-        if (!app.keepData) return "已安装并清空原有数据"
+        val cleared = runCatching { Pm.clear(0, app.pkg).code == 0 }.onFailure {
+            if (it is CancellationException) throw it
+        }.getOrDefault(false)
+        if (!app.keepData) return if (cleared) "已安装并清空原有数据" else "已安装（原有数据未清空）"
+        check(cleared) { "无法清空新机上的旧数据" }
 
         app.dataParts.forEach { part ->
             entity.indexInfo.compressionType = compressionOf(part.name)
             val type = DATA_TYPES.first { it.type == part.type }
             check(restore.restoreData(0, entity, detail, type, dir.path).code == 0) { "数据回填失败：${part.type}" }
         }
-        restore.restorePermissions(0, entity)
-        restore.restoreSsaid(0, entity)
+        runCatching { restore.restorePermissions(0, entity) }.onFailure { if (it is CancellationException) throw it }
+        runCatching { restore.restoreSsaid(0, entity) }.onFailure { if (it is CancellationException) throw it }
         return "已安装并回填数据"
     }
 }

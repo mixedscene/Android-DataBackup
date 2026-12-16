@@ -35,12 +35,13 @@ internal class MovePrefs @Inject constructor(@ApplicationContext private val con
     }
 
     suspend fun pin() {
-        if (store.getBoolean("active", false)) return
         readOriginals()
-        store.edit().putBoolean("active", true).apply()
+        if (!store.getBoolean("active", false)) {
+            store.edit().putBoolean("active", true).apply()
+        }
         context.saveSelectionType(SelectionType.DEFAULT)
         context.saveCompressionTest(false)
-        context.saveCleanRestoring(true)
+        context.saveCleanRestoring(false)
         context.saveFollowSymlinks(false)
     }
 
@@ -55,9 +56,7 @@ internal class MovePrefs @Inject constructor(@ApplicationContext private val con
         restored = runCatching { context.saveFollowSymlinks(store.getBoolean("symlinks", false)) }.isSuccess && restored
         if (restored) {
             store.edit().clear().apply()
-        } else {
-            // Keep the saved originals so the next attempt can still put them back.
-            store.edit().putBoolean("active", false).apply()
         }
+        // On failure keep active/originals so the next launch retries the restore.
     }
 }

@@ -62,6 +62,9 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -72,6 +75,7 @@ import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.util.Date
 import javax.inject.Inject
+import kotlin.random.Random
 
 @AndroidEntryPoint
 class MoveActivity : ComponentActivity() {
@@ -88,6 +92,8 @@ class MoveActivity : ComponentActivity() {
 
     private var link: MoveLink? = null
     private var manual: MoveManual? = null
+    private var hotspot: MoveHotspot? = null
+    private var server: MoveServerTransport? = null
     private var sender: MoveSender? = null
     private var job: Job? = null
     private var token = ""
@@ -97,6 +103,7 @@ class MoveActivity : ComponentActivity() {
     private var status by mutableStateOf("两台手机都需已 Root 并安装同一版本。")
     private var qr by mutableStateOf<Bitmap?>(null)
     private var invite by mutableStateOf<MoveInvite?>(null)
+    private var pendingHotspot by mutableStateOf<MoveInvite?>(null)
     private var ownerAddress by mutableStateOf("")
     private var manualOpen by mutableStateOf(false)
     private var manualToken by mutableStateOf("")
@@ -219,6 +226,12 @@ class MoveActivity : ComponentActivity() {
                 Phase.Pairing -> {
                     if (isOld) {
                         Button(modifier = Modifier.fillMaxWidth(), onClick = { scan() }) { Text("扫描新手机的二维码") }
+                        pendingHotspot?.let { wired ->
+                            Button(modifier = Modifier.fillMaxWidth(), onClick = { continueHotspot() }) {
+                                Text("已连接热点，继续")
+                            }
+                            Text("若自动连接失败：在系统 Wi‑Fi 中连接 ${wired.ssid}（密码 ${wired.passphrase}），再点上面的按钮。")
+                        }
                         OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { manualOpen = true }) {
                             Text("手动输入配对信息")
                         }
@@ -230,7 +243,11 @@ class MoveActivity : ComponentActivity() {
                             Image(bitmap = it.asImageBitmap(), contentDescription = "配对二维码", modifier = Modifier.size(260.dp))
                         }
                         invite?.let {
-                            Text("网络名称：${it.ssid}\n密码：${it.passphrase}\n新机地址：$ownerAddress\n配对码：${it.token}")
+                            if (it.mode == "hotspot") {
+                                Text("热点名称：${it.ssid}\n密码：${it.passphrase}\n配对码：${it.token}")
+                            } else {
+                                Text("网络名称：${it.ssid}\n密码：${it.passphrase}\n新机地址：$ownerAddress\n配对码：${it.token}")
+                            }
                         }
                         Text("无法扫码时：让旧手机在系统 Wi‑Fi 中连接上面的网络，再点“手动输入配对信息”。")
                     }
@@ -356,7 +373,50 @@ class MoveActivity : ComponentActivity() {
             status = "点击按钮扫描新手机上的二维码；无法扫码时使用手动连接"
             return
         }
-        status = "正在创建直连并生成二维码…"
+        job = lifecycleScope.launch {
+            runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }.onFailure {
+                if (it is CancellationException) throw it
+            }
+            status = "正在选择最快的直连方式…"
+            val started = try {
+                startHotspotSession()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+            if (!started) {
+                if (!isActive || phase != Phase.Pairing) return@launch
+                startP2P()
+            }
+        }
+    }
+
+    /** New phone: tries the root hotspot (160MHz/80MHz/5GHz) and then the public local-only hotspot. */
+    private suspend fun startHotspotSession(): Boolean {
+        val hs = MoveHotspot(this)
+        hotspot = hs
+        val (ssid, pass) = MoveHotspot.credentials()
+        val label = withContext(Dispatchers.IO) { hs.start(ssid, pass) }
+        if (label == null || hotspot !== hs || !currentCoroutineContext().isActive) {
+            runCatching { hs.close() }
+            if (hotspot === hs) hotspot = null
+            return false
+        }
+        token = (100000 + Random.nextInt(900000)).toString()
+        val wired = MoveInvite(ssid, pass, "", token, "hotspot")
+        invite = wired
+        qr = qrBitmap(wired.encode())
+        status = "$label 已开启，请用旧手机扫码"
+        val transport = MoveServerTransport()
+        server = transport
+        startNewSession(transport)
+        return true
+    }
+
+    /** New phone: Wi-Fi Direct fallback. */
+    private fun startP2P() {
+        status = "正在创建 Wi-Fi Direct 并生成二维码…"
         if (!newLink(owner = true, onInvite = {
                 token = it.token
                 invite = it
@@ -364,9 +424,11 @@ class MoveActivity : ComponentActivity() {
                 status = "请用旧手机扫描二维码；无法扫码时用下方的手动连接"
             }, onFormed = { address ->
                 ownerAddress = address.hostAddress.orEmpty()
-                startNewSession(MoveTransport { link!!.openSockets(it, address) })
+                val active = link
+                if (active != null) startNewSession(MoveTransport { active.openSockets(it, address) })
             })) return
-        runCatching { link?.start() }.onFailure { reset(it.message ?: "无法启动 Wi-Fi 直连") }
+        val active = link ?: return
+        runCatching { active.start() }.onFailure { reset(it.message ?: "无法启动 Wi-Fi 直连") }
     }
 
     private fun scan() {
@@ -385,19 +447,94 @@ class MoveActivity : ComponentActivity() {
         link = null
         runCatching { manual?.close() }
         manual = null
+        runCatching { server?.close() }
+        server = null
+        pendingHotspot = null
+        val hs = hotspot
+        hotspot = null
+        // Stop synchronously so a late `stop-softap` can never tear down the next session's hotspot.
+        if (hs != null) runCatching { runBlocking { hs.close() } }
     }
 
     private fun join(parsed: MoveInvite) {
+        if (parsed.mode == "hotspot") {
+            joinHotspot(parsed)
+            return
+        }
         stopSession()
         token = parsed.token
         status = "正在连接新手机…"
         if (!newLink(owner = false, onInvite = {}, onFormed = { address ->
-                startOldSession(MoveTransport { link!!.openSockets(it, address) })
+                val active = link
+                if (active != null) startOldSession(MoveTransport { active.openSockets(it, address) })
             })) return
         runCatching {
             link?.start()
             link?.join(parsed)
         }.onFailure { reset(it.message ?: "无法连接新手机") }
+    }
+
+    private fun joinHotspot(wired: MoveInvite) {
+        stopSession()
+        token = wired.token
+        pendingHotspot = wired
+        status = "正在连接新手机热点 ${wired.ssid}…"
+        job = lifecycleScope.launch {
+            runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }.onFailure {
+                if (it is CancellationException) throw it
+            }
+            val hs = MoveHotspot(this@MoveActivity)
+            hotspot = hs
+            runCatching { hs.connect(wired.ssid, wired.passphrase) }
+            val address = awaitGateway(hs)
+            if (!isActive) return@launch
+            if (address != null) {
+                pendingHotspot = null
+                job = null
+                startOldHotspotSession(address)
+            } else {
+                status = "无法自动连接热点。请在系统 Wi‑Fi 中连接 ${wired.ssid}（密码 ${wired.passphrase}），连上后点“已连接热点，继续”"
+            }
+        }
+    }
+
+    private suspend fun awaitGateway(hs: MoveHotspot): InetAddress? {
+        repeat(30) {
+            if (!currentCoroutineContext().isActive) return null
+            val first = hs.gateway()
+            if (first != null) {
+                delay(300)
+                val second = hs.gateway()
+                if (second == first) return first
+            } else {
+                delay(500)
+            }
+        }
+        return null
+    }
+
+    private fun continueHotspot() {
+        val wired = pendingHotspot ?: return
+        job?.cancel()
+        job = lifecycleScope.launch {
+            val hs = hotspot ?: MoveHotspot(this@MoveActivity).also { hotspot = it }
+            val address = awaitGateway(hs)
+            if (!isActive) return@launch
+            if (address != null) {
+                pendingHotspot = null
+                job = null
+                startOldHotspotSession(address)
+            } else {
+                status = "还没有连上新手机热点 ${wired.ssid}，请先在系统 Wi‑Fi 中连接它"
+            }
+        }
+    }
+
+    private fun startOldHotspotSession(address: InetAddress) {
+        val m = MoveManual(address, token)
+        manual = m
+        status = "正在连接新手机…"
+        startOldSession(MoveTransport { m.open(it) })
     }
 
     private fun joinManual(tokenText: String, addressText: String) {
@@ -410,9 +547,10 @@ class MoveActivity : ComponentActivity() {
         token = value
         manualOpen = false
         stopSession()
-        manual = MoveManual(parsed, token)
+        val m = MoveManual(parsed, token)
+        manual = m
         status = "正在连接新手机…"
-        startOldSession(MoveTransport { manual!!.open(it) })
+        startOldSession(MoveTransport { m.open(it) })
     }
 
     private fun qrBitmap(text: String): Bitmap {
@@ -430,6 +568,7 @@ class MoveActivity : ComponentActivity() {
         status = "正在建立连接…"
         val session = MoveSender(engine, staging, prefs, token, CHANNELS, sink)
         sender = session
+        job?.cancel()
         job = lifecycleScope.launch {
             try {
                 runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }
@@ -450,7 +589,7 @@ class MoveActivity : ComponentActivity() {
     }
 
     private fun startNewSession(transport: MoveTransport) {
-        status = "等待旧手机扫码连接…"
+        status = "等待旧手机连接…"
         job = lifecycleScope.launch {
             try {
                 runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }

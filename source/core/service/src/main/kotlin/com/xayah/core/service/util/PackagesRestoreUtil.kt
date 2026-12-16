@@ -200,26 +200,27 @@ class PackagesRestoreUtil @Inject constructor(
                         else -> {
                             var pmSession = ""
                             Pm.Install.create(userId = userId).also { result ->
+                                out.addAll(result.out)
                                 if (result.isSuccess) pmSession = result.outString
+                                else isSuccess = false
                             }
                             if (pmSession.isNotEmpty()) {
                                 out.add(log { "Install session: $pmSession." })
 
-                            } else {
-                                isSuccess = false
-                                out.add(log { "Failed to get install session." })
-                            }
+                                apksPath.forEach { apkPath ->
+                                    Pm.Install.write(session = pmSession, srcName = PathUtil.getFileName(apkPath), src = apkPath).also { result ->
+                                        isSuccess = isSuccess && result.isSuccess
+                                        out.addAll(result.out)
+                                    }
+                                }
 
-                            apksPath.forEach { apkPath ->
-                                Pm.Install.write(session = pmSession, srcName = PathUtil.getFileName(apkPath), src = apkPath).also { result ->
+                                Pm.Install.commit(pmSession).also { result ->
                                     isSuccess = isSuccess && result.isSuccess
                                     out.addAll(result.out)
                                 }
-                            }
-
-                            Pm.Install.commit(pmSession).also { result ->
-                                isSuccess = isSuccess && result.isSuccess
-                                out.addAll(result.out)
+                            } else {
+                                isSuccess = false
+                                out.add(log { "Failed to get install session." })
                             }
                         }
                     }

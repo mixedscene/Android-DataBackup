@@ -4,10 +4,10 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.wifi.SoftApConfiguration
 import android.net.wifi.WifiManager
 import android.os.Build
-import androidx.core.content.ContextCompat
+import android.os.Handler
+import android.os.Looper
 import com.xayah.core.util.command.BaseUtil
 import com.xayah.core.util.model.ShellResult
 import kotlinx.coroutines.CancellationException
@@ -60,6 +60,11 @@ internal class MoveHotspot(private val context: Context) {
     @Volatile private var closed = false
     @Volatile private var rootAttempted = false
 
+    @Volatile var ssid: String = ""
+        private set
+    @Volatile var pass: String = ""
+        private set
+
     /** Starts the new phone's access point. Returns a short label of the chosen scheme, or null. */
     suspend fun start(ssid: String, pass: String): String? = withContext(Dispatchers.IO) {
         if (closed) return@withContext null
@@ -76,12 +81,14 @@ internal class MoveHotspot(private val context: Context) {
             return@withContext null
         }
         if (root != null) {
+            this.ssid = ssid
+            this.pass = pass
             mode = "root"
             return@withContext root
         }
         runCatching { ROOT_LOCK.withLock { stopRootLocked() } }
         if (closed) return@withContext null
-        if (startLocal(ssid, pass) && !closed && reservation != null) {
+        if (startLocal() && !closed && reservation != null) {
             mode = "loh"
             return@withContext "本机热点"
         }
@@ -157,30 +164,38 @@ internal class MoveHotspot(private val context: Context) {
         runCatching { BaseUtil.execute("cmd wifi force-softap-band disabled", log = false) }
     }
 
-    private suspend fun startLocal(ssid: String, pass: String): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+    @Suppress("DEPRECATION")
+    private fun reservationCredentials(res: WifiManager.LocalOnlyHotspotReservation): Pair<String, String>? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val config = runCatching { res.softApConfiguration }.getOrNull() ?: return null
+            val actualSsid = runCatching { config.ssid }.getOrNull().orEmpty()
+            val actualPass = runCatching { config.passphrase }.getOrNull().orEmpty()
+            return if (actualSsid.isNotEmpty()) actualSsid to actualPass else null
+        }
+        val config = runCatching { res.wifiConfiguration }.getOrNull() ?: return null
+        val actualSsid = runCatching { config.SSID }.getOrNull().orEmpty().removeSurrounding("\"")
+        val actualPass = runCatching { config.preSharedKey }.getOrNull().orEmpty()
+        return if (actualSsid.isNotEmpty()) actualSsid to actualPass else null
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun startLocal(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         if (closed) return false
         val wm = context.getSystemService(WifiManager::class.java) ?: return false
+        val handler = Handler(Looper.getMainLooper())
         return withTimeoutOrNull(30_000L) {
             suspendCancellableCoroutine { cont ->
-                val config = runCatching {
-                    SoftApConfiguration.Builder()
-                        .setSsid(ssid)
-                        .setPassphrase(pass, SoftApConfiguration.SECURITY_TYPE_WPA2_PSK)
-                        .setBand(SoftApConfiguration.BAND_5GHZ)
-                        .build()
-                }.getOrNull()
-                if (config == null) {
-                    if (cont.isActive) cont.resume(false)
-                    return@suspendCancellableCoroutine
-                }
                 val callback = object : WifiManager.LocalOnlyHotspotCallback() {
                     override fun onStarted(res: WifiManager.LocalOnlyHotspotReservation) {
-                        if (closed || !cont.isActive || reservation != null) {
+                        val creds = if (!closed && cont.isActive && reservation == null) reservationCredentials(res) else null
+                        if (creds == null) {
                             runCatching { res.close() }
                             if (cont.isActive) cont.resume(false)
                             return
                         }
+                        ssid = creds.first
+                        pass = creds.second
                         reservation = res
                         if (closed) {
                             if (reservation === res) reservation = null
@@ -196,7 +211,7 @@ internal class MoveHotspot(private val context: Context) {
                     }
                 }
                 runCatching {
-                    wm.startLocalOnlyHotspotWithConfiguration(config, ContextCompat.getMainExecutor(context), callback)
+                    wm.startLocalOnlyHotspot(callback, handler)
                 }.onFailure {
                     if (cont.isActive) cont.resume(false)
                 }

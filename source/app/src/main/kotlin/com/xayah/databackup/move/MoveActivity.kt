@@ -404,7 +404,7 @@ class MoveActivity : ComponentActivity() {
             return false
         }
         token = (100000 + Random.nextInt(900000)).toString()
-        val wired = MoveInvite(ssid, pass, "", token, "hotspot")
+        val wired = MoveInvite(hs.ssid.ifEmpty { ssid }, hs.pass.ifEmpty { pass }, "", token, "hotspot")
         invite = wired
         qr = qrBitmap(wired.encode())
         status = "$label 已开启，请用旧手机扫码"

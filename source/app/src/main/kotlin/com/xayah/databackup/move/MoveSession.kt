@@ -1,6 +1,7 @@
 package com.xayah.databackup.move
 
 import com.xayah.core.model.database.PackageEntity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -108,20 +109,30 @@ internal class MoveSender(
                 check(start.isNotEmpty() && start[0] == "GO") { "新手机未就绪" }
 
                 val packed = Channel<MoveApp>(1)
+                // Internal storage is faster, but fall back to shared storage when root cannot write there.
+                val external = !engine.rootWritable(staging.root(false))
+                val dirs = java.util.concurrent.ConcurrentHashMap<Int, File>()
                 packer = launch(Dispatchers.IO) {
                     apps.forEachIndexed { index, entity ->
-                        val dir = staging.dir(index, entity.packageName)
-                        if (staging.free() < engine.needOnOldPhone(entity)) {
+                        val need = engine.needOnOldPhone(entity)
+                        var useExternal = external
+                        if (staging.free(useExternal) < need && staging.free(!useExternal) >= need &&
+                            engine.rootWritable(staging.root(!useExternal))
+                        ) {
+                            useExternal = !useExternal
+                        }
+                        if (staging.free(useExternal) < need) {
                             controlChannel.send("SKIPPED $index ${entity.packageName} ${encodeText("旧手机空间不足")}")
                             sink.result(entity.packageName, false, "旧机空间不足，已跳过")
                             finished.incrementAndGet()
                         } else {
-                            val packedApp = runCatching { engine.pack(entity, index, keepData, dir) }
+                            val packedApp = packApp(entity, index, keepData, useExternal, dirs)
                             if (packedApp.isSuccess) {
-                                packed.send(packedApp.getOrThrow())
+                                val app = packedApp.getOrThrow()
+                                if (keepData && !app.keepData) sink.status("${entity.packageName} 的数据打包失败，只迁移安装包")
+                                packed.send(app)
                             } else {
                                 val reason = packedApp.exceptionOrNull()?.message ?: "打包失败"
-                                dir.deleteRecursively()
                                 controlChannel.send("SKIPPED $index ${entity.packageName} ${encodeText(reason)}")
                                 sink.result(entity.packageName, false, reason)
                                 finished.incrementAndGet()
@@ -147,7 +158,8 @@ internal class MoveSender(
 
                 var pending = 0
                 for (app in packed) {
-                    served = Served(app, staging.dir(app.index, app.pkg))
+                    val dir = dirs.remove(app.index) ?: staging.dir(app.index, app.pkg, external)
+                    served = Served(app, dir)
                     controlChannel.app(app)
                     pending++
                     sink.status("正在传输 ${app.pkg}")
@@ -171,7 +183,7 @@ internal class MoveSender(
                         }
                     }
                     served = null
-                    staging.dir(app.index, app.pkg).deleteRecursively()
+                    dir.deleteRecursively()
                 }
 
                 controlChannel.timeout(120_000)
@@ -209,6 +221,39 @@ internal class MoveSender(
                     prefs.restore()
                     if (settled) staging.clear()
                 }
+            }
+        }
+    }
+
+    private suspend fun packApp(
+        entity: PackageEntity,
+        index: Int,
+        keepData: Boolean,
+        external: Boolean,
+        dirs: MutableMap<Int, File>,
+    ): Result<MoveApp> {
+        val first = staging.dir(index, entity.packageName, external)
+        return try {
+            dirs[index] = first
+            Result.success(engine.pack(entity, index, keepData, first))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            first.deleteRecursively()
+            val second = staging.dir(index, entity.packageName, !external)
+            try {
+                dirs[index] = second
+                Result.success(engine.pack(entity, index, keepData, second))
+            } catch (e2: CancellationException) {
+                throw e2
+            } catch (e2: Exception) {
+                second.deleteRecursively()
+                dirs.remove(index)
+                Result.failure(
+                    IllegalStateException(
+                        "${e.message ?: "打包失败"}；换用${if (external) "内部" else "外部"}存储后仍失败：${e2.message ?: "打包失败"}",
+                    ),
+                )
             }
         }
     }
@@ -304,9 +349,10 @@ internal class MoveReceiver(
 
                 val received = AtomicLong(0)
                 val installQueue = Channel<MoveApp>(1)
+                val dirs = java.util.concurrent.ConcurrentHashMap<Int, File>()
                 installer = launch(Dispatchers.IO) {
                     for (app in installQueue) {
-                        val dir = staging.dir(app.index, app.pkg)
+                        val dir = dirs.remove(app.index) ?: staging.dir(app.index, app.pkg)
                         val installed = runCatching { engine.install(app, dir) }
                         val text = installed.getOrElse { it.message ?: "安装失败" }
                         if (installed.isSuccess) dir.deleteRecursively()
@@ -336,12 +382,15 @@ internal class MoveReceiver(
                     when (head[0]) {
                         "APP" -> {
                             val app = control.line.readApp(head)
-                            val dir = staging.dir(app.index, app.pkg)
-                            if (staging.free() < engine.needOnNewPhone(app)) {
+                            val need = engine.needOnNewPhone(app)
+                            val useExternal = staging.free(false) < need && staging.free(true) >= need
+                            val dir = staging.dir(app.index, app.pkg, useExternal)
+                            if (staging.free(useExternal) < need) {
                                 control.send("SKIP ${app.index} ${encodeText("新手机空间不足")}")
                                 sink.result(app.pkg, false, "新机空间不足，已跳过")
                                 done.incrementAndGet()
                             } else {
+                                dirs[app.index] = dir
                                 dir.mkdirs()
                                 val written = app.parts.associate { it.name to AtomicLong(0) }
                                 val tasks = Channel<RangeTask>(Channel.UNLIMITED)

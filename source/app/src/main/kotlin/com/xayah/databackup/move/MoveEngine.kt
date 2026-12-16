@@ -95,6 +95,27 @@ internal class MoveEngine @Inject constructor(
         }
     }
 
+    private var zstdChecked = false
+    private var zstdAvailable = false
+
+    private suspend fun hasZstd(): Boolean {
+        if (!zstdChecked) {
+            zstdAvailable = runCatching { BaseUtil.execute("zstd", "--version", log = false).code == 0 }.getOrDefault(false)
+            zstdChecked = true
+        }
+        return zstdAvailable
+    }
+
+    /** True when the root shell can create files in [dir]; some root setups cannot write into app data. */
+    suspend fun rootWritable(dir: File): Boolean = runCatching {
+        dir.mkdirs()
+        val probe = File(dir, ".probe")
+        val result = BaseUtil.execute("touch", probe.path, log = false)
+        val ok = result.code == 0 && root.exists(probe.path)
+        runCatching { BaseUtil.execute("rm", "-f", probe.path, log = false) }
+        ok
+    }.onFailure { if (it is CancellationException) throw it }.getOrDefault(false)
+
     suspend fun pack(source: PackageEntity, index: Int, keepData: Boolean, dir: File): MoveApp {
         val entity = source.copy(id = 0)
         root.forceStopPackageAsUser(entity.packageName, 0)
@@ -103,10 +124,12 @@ internal class MoveEngine @Inject constructor(
         val detail = newDetail(OpType.BACKUP, dir, entity)
         entity.dataStates = states(keepData)
         entity.indexInfo.compressionType = CompressionType.TAR
-        check(backup.backupApk(entity, null, detail, dir.path).code == 0) { "安装包打包失败" }
+        val apk = backup.backupApk(entity, null, detail, dir.path)
+        check(apk.code == 0) { "安装包打包失败：${apk.outString.replace('\n', ' ').trim().takeLast(200)}" }
         var data = keepData
         if (keepData) {
-            entity.indexInfo.compressionType = CompressionType.LZ4
+            // Without the bundled zstd the data archives would fail, so fall back to plain tar.
+            entity.indexInfo.compressionType = if (hasZstd()) CompressionType.LZ4 else CompressionType.TAR
             for (type in DATA_TYPES) {
                 if (backup.backupData(entity, detail, null, type, dir.path).code == -1) {
                     data = false

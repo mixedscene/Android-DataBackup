@@ -14,19 +14,17 @@ object Tar {
 
         // Compress
         val result = if (extra.isEmpty()) {
-            // tar --totals -cpf - $src > "$dst"
+            // tar -cf - $src > "$dst"
             execute(
-                "--totals",
-                "-cpf",
+                "-cf",
                 "- $src",
                 ">",
                 "${SymbolUtil.QUOTE}$dst${SymbolUtil.QUOTE}",
             )
         } else {
-            // tar --totals -cpf - $src | $extra > "$dst"
+            // tar -cf - $src | $extra > "$dst"
             execute(
-                "--totals",
-                "-cpf",
+                "-cf",
                 "- $src",
                 "|",
                 extra,
@@ -45,12 +43,11 @@ object Tar {
         run {
             val exclusion = exclusionList.trim().map { "--exclude=$it" }.toSpaceString()
             if (extra.isEmpty()) {
-                // tar --totals "$exclusion" $h -cpf - -C "$srcDir" -- "$src" > "$dst"
+                // tar "$exclusion" $h -cf - -C "$srcDir" -- "$src" > "$dst"
                 execute(
-                    "--totals",
                     exclusion,
                     h,
-                    "-cpf",
+                    "-cf",
                     "-",
                     "-C",
                     "${SymbolUtil.QUOTE}$srcDir${SymbolUtil.QUOTE}",
@@ -60,12 +57,11 @@ object Tar {
                     "${SymbolUtil.QUOTE}$dst${SymbolUtil.QUOTE}",
                 )
             } else {
-                // tar --totals "$exclusion" $h -cpf - -C "$srcDir" -- "$src" | $extra > "$dst"
+                // tar "$exclusion" $h -cf - -C "$srcDir" -- "$src" | $extra > "$dst"
                 execute(
-                    "--totals",
                     exclusion,
                     h,
-                    "-cpf",
+                    "-cf",
                     "-",
                     "-C",
                     "${SymbolUtil.QUOTE}$srcDir${SymbolUtil.QUOTE}",
@@ -107,16 +103,15 @@ object Tar {
 
     suspend fun decompress(src: String, dst: String, extra: String): ShellResult = run {
         if (extra.isEmpty()) {
-            // tar --totals -xmpf "$src" -C "$dst"
+            // tar -xmf "$src" -C "$dst"
             execute(
-                "--totals",
-                "-xmpf",
+                "-xmf",
                 "${SymbolUtil.QUOTE}$src${SymbolUtil.QUOTE}",
                 "-C",
                 "${SymbolUtil.QUOTE}$dst${SymbolUtil.QUOTE}",
             )
         } else {
-            // zstd -d -c "$src" | tar --totals -xmpf - -C "$dst"
+            // zstd -d -c "$src" | tar -xmf - -C "$dst"
             BaseUtil.execute(
                 "zstd",
                 "-d",
@@ -124,8 +119,7 @@ object Tar {
                 "${SymbolUtil.QUOTE}$src${SymbolUtil.QUOTE}",
                 "|",
                 "tar",
-                "--totals",
-                "-xmpf",
+                "-xmf",
                 "-",
                 "-C",
                 "${SymbolUtil.QUOTE}$dst${SymbolUtil.QUOTE}",
@@ -136,18 +130,17 @@ object Tar {
     suspend fun decompress(exclusionList: List<String>, clear: String, m: Boolean, src: String, dst: String, extra: String): ShellResult = run {
         val exclusion = exclusionList.trim().map { "--exclude=$it" }.toSpaceString()
         if (extra.isEmpty()) {
-            // tar --totals "$exclusion" $clear -xmpf "$src" -C "$dst"
+            // tar "$exclusion" $clear -xmf "$src" -C "$dst"
             execute(
-                "--totals",
                 exclusion,
                 clear,
-                if (m) "-xmpf" else "-xpf",
+                if (m) "-xmf" else "-xf",
                 "${SymbolUtil.QUOTE}$src${SymbolUtil.QUOTE}",
                 "-C",
                 "${SymbolUtil.QUOTE}$dst${SymbolUtil.QUOTE}",
             )
         } else {
-            // zstd -d -c "$src" | tar --totals "$exclusion" $clear -xmpf - -C "$dst"
+            // zstd -d -c "$src" | tar "$exclusion" $clear -xmf - -C "$dst"
             BaseUtil.execute(
                 "zstd",
                 "-d",
@@ -155,10 +148,9 @@ object Tar {
                 "${SymbolUtil.QUOTE}$src${SymbolUtil.QUOTE}",
                 "|",
                 "tar",
-                "--totals",
                 exclusion,
                 clear,
-                "-xmpf",
+                "-xmf",
                 "-",
                 "-C",
                 "${SymbolUtil.QUOTE}$dst${SymbolUtil.QUOTE}",

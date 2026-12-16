@@ -376,9 +376,7 @@ class MoveActivity : ComponentActivity() {
             return
         }
         job = lifecycleScope.launch {
-            runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }.onFailure {
-                if (it is CancellationException) throw it
-            }
+            ensureTools()
             status = "正在选择最快的直连方式…"
             val started = try {
                 startHotspotSession()
@@ -485,9 +483,7 @@ class MoveActivity : ComponentActivity() {
         pendingHotspot = wired
         status = "正在连接新手机热点 ${wired.ssid}…"
         job = lifecycleScope.launch {
-            runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }.onFailure {
-                if (it is CancellationException) throw it
-            }
+            ensureTools()
             val hs = MoveHotspot(this@MoveActivity)
             hotspot = hs
             runCatching { hs.connect(wired.ssid, wired.passphrase) }
@@ -581,6 +577,24 @@ class MoveActivity : ComponentActivity() {
         return Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.RGB_565)
     }
 
+    /**
+     * The packing and restore commands need the bundled tar/zstd binaries; without them the shell
+     * falls back to the system tar, which rejects the options the archive helpers use.
+     */
+    private suspend fun ensureTools() {
+        val bin = File(filesDir, "bin")
+        val ready = File(bin, "tar").canExecute() && File(bin, "zstd").canExecute()
+        if (!ready) {
+            status = "正在准备工具…"
+            runCatching { BaseUtil.releaseBase(this@MoveActivity) }.onFailure {
+                if (it is CancellationException) throw it
+            }
+        }
+        runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }.onFailure {
+            if (it is CancellationException) throw it
+        }
+    }
+
     private fun startOldSession(transport: MoveTransport) {
         status = "正在建立连接…"
         val session = MoveSender(engine, staging, prefs, token, CHANNELS, sink)
@@ -588,7 +602,7 @@ class MoveActivity : ComponentActivity() {
         job?.cancel()
         job = lifecycleScope.launch {
             try {
-                runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }
+                ensureTools()
                 session.connect(transport)
                 val installed = withContext(Dispatchers.IO) { engine.installedApps() }
                 check(installed.isNotEmpty()) { "旧手机上没有可迁移的应用" }
@@ -609,7 +623,7 @@ class MoveActivity : ComponentActivity() {
         status = "等待旧手机连接…"
         job = lifecycleScope.launch {
             try {
-                runCatching { BaseUtil.initializeEnvironment(this@MoveActivity) }
+                ensureTools()
                 MoveReceiver(engine, staging, prefs, token, CHANNELS, sink) {
                     runOnUiThread { phase = Phase.Running }
                 }.run(transport)

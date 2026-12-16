@@ -81,8 +81,8 @@ internal class MoveHotspot(private val context: Context) {
             return@withContext null
         }
         if (root != null) {
-            this.ssid = ssid
-            this.pass = pass
+            this@MoveHotspot.ssid = ssid
+            this@MoveHotspot.pass = pass
             mode = "root"
             return@withContext root
         }

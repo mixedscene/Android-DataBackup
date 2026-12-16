@@ -141,12 +141,22 @@ internal class MoveEngine @Inject constructor(
         entity.indexInfo.compressionType = compressionOf(app.apk.name)
         var installed = restore.restoreApk(0, entity, detail, dir.path)
         var removed = true
-        if (installed.code != 0 && root.queryInstalled(app.pkg, 0)) {
+        val conflict = installed.code != 0 && root.queryInstalled(app.pkg, 0) &&
+            (installed.outString.contains("UPDATE_INCOMPATIBLE", ignoreCase = true) ||
+                installed.outString.contains("INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES", ignoreCase = true))
+        if (conflict) {
             // A package already present with another signature cannot be replaced in place.
             removed = Pm.uninstall(0, app.pkg).code == 0
-            installed = restore.restoreApk(0, entity, detail, dir.path)
+            if (removed) installed = restore.restoreApk(0, entity, detail, dir.path)
         }
-        check(installed.code == 0) { if (removed) "安装失败" else "安装失败，且无法卸载新机上原有的同名应用" }
+        check(installed.code == 0) {
+            val why = installed.outString.replace('\n', ' ').trim().takeLast(240)
+            when {
+                !removed -> "安装失败，且无法卸载新机上原有的同名应用${if (why.isEmpty()) "" else "：$why"}"
+                why.isEmpty() -> "安装失败"
+                else -> "安装失败：$why"
+            }
+        }
         // Overwrite install keeps the old data directory; drop it before writing migrated data.
         check(Pm.clear(0, app.pkg).code == 0) { "无法清空新机上的旧数据" }
         if (!app.keepData) return "已安装并清空原有数据"

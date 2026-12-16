@@ -228,12 +228,20 @@ internal class MoveLink(
                         if (closed || formed) return@requestConnectionInfo
                         try {
                             val address = info?.groupOwnerAddress
-                            if (address == null) {
+                            if (info == null || !info.groupFormed || address == null) {
                                 if (++addressAttempts <= 8) handler.postDelayed({ publish() }, 600L)
                                 else fail("无法读取直连地址，请重试")
                                 return@requestConnectionInfo
                             }
                             formed = true
+                            val band = runCatching { group.frequency }.getOrNull()?.let {
+                                when {
+                                    it >= 5000 -> "5GHz"
+                                    it > 0 -> "2.4GHz"
+                                    else -> null
+                                }
+                            }
+                            if (band != null) onStatus("Wi-Fi 直连已建立（$band）")
                             // The invitation (and its token) must reach the app before the session starts.
                             runCatching {
                                 onInvite(

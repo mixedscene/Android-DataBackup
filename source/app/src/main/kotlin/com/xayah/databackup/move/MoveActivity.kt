@@ -76,7 +76,7 @@ import javax.inject.Inject
 @AndroidEntryPoint
 class MoveActivity : ComponentActivity() {
     private companion object {
-        const val CHANNELS = 4
+        const val CHANNELS = 6
         const val DEFAULT_OWNER_ADDRESS = "192.168.49.1"
     }
 

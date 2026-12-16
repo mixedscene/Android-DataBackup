@@ -16,8 +16,8 @@ import java.util.zip.GZIPOutputStream
 
 internal const val MOVE_PORT = 42761
 internal const val MOVE_VERSION = 1
-internal const val MOVE_RANGE = 4L * 1024 * 1024
-internal const val MOVE_BUFFER = 1024 * 1024
+internal const val MOVE_RANGE = 8L * 1024 * 1024
+internal const val MOVE_BUFFER = 2 * 1024 * 1024
 
 internal data class MovePart(val name: String, val size: Long) {
     init {

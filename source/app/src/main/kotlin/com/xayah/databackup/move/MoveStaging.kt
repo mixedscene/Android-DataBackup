@@ -5,7 +5,8 @@ import java.io.File
 
 /** Temporary archives live in the app's own external directory, never in the user's backup library. */
 internal class MoveStaging(context: Context) {
-    val root: File = File(context.getExternalFilesDir(null) ?: context.filesDir, "phonemove").also { it.mkdirs() }
+    // Internal storage avoids the slower FUSE layer of shared storage.
+    val root: File = File(context.filesDir, "phonemove").also { it.mkdirs() }
 
     fun dir(index: Int, packageName: String): File = File(root, "$index-$packageName")
 

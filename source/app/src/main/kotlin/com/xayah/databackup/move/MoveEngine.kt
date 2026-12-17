@@ -1,6 +1,8 @@
 package com.xayah.databackup.move
 
 import android.content.Context
+import android.graphics.Bitmap
+import androidx.core.graphics.drawable.toBitmap
 import com.xayah.core.data.repository.AppsRepo
 import com.xayah.core.data.repository.PackageRepository
 import com.xayah.core.database.dao.TaskDao
@@ -23,6 +25,8 @@ import com.xayah.core.util.command.Pm
 import com.xayah.core.util.command.SELinux
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 
@@ -50,6 +54,17 @@ internal class MoveEngine @Inject constructor(
         return pkgRepo.queryPackages(OpType.BACKUP, blocked = false)
             .filter { it.userId == 0 && !it.isSystemApp && it.packageName != context.packageName }
             .sortedBy { it.packageInfo.label.lowercase() }
+    }
+
+    suspend fun icons(list: List<PackageEntity>): Map<String, Bitmap> = withContext(Dispatchers.IO) {
+        val pm = context.packageManager
+        val result = LinkedHashMap<String, Bitmap>(list.size)
+        for (entity in list) {
+            runCatching {
+                result[entity.packageName] = pm.getApplicationIcon(entity.packageName).toBitmap(120, 120)
+            }
+        }
+        result
     }
 
     fun needOnOldPhone(entity: PackageEntity): Long = (entity.storageStatsBytes * 1.3).toLong() + MARGIN

@@ -93,10 +93,10 @@ internal class MoveSender(
         }
     }
 
-    suspend fun send(apps: List<PackageEntity>, keepData: Boolean) = withContext(Dispatchers.IO) {
+    suspend fun send(apps: List<Pair<PackageEntity, Boolean>>) = withContext(Dispatchers.IO) {
         coroutineScope {
             val controlChannel = checkNotNull(control) { "尚未连接" }
-            val names = apps.map { it.packageName }
+            val names = apps.map { it.first.packageName }
             val servedBytes = AtomicLong(0)
             val finished = AtomicInteger(0)
             val total = apps.size
@@ -113,7 +113,9 @@ internal class MoveSender(
                 val external = !engine.rootWritable(staging.root(false))
                 val dirs = java.util.concurrent.ConcurrentHashMap<Int, File>()
                 packer = launch(Dispatchers.IO) {
-                    apps.forEachIndexed { index, entity ->
+                    apps.forEachIndexed { index, pair ->
+                        val entity = pair.first
+                        val keepData = pair.second
                         val need = engine.needOnOldPhone(entity)
                         var useExternal = external
                         if (staging.free(useExternal) < need && staging.free(!useExternal) >= need &&

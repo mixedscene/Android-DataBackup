@@ -19,6 +19,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -36,19 +37,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.google.zxing.BarcodeFormat
@@ -57,7 +60,6 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.util.command.BaseUtil
-import com.xayah.databackup.SplashActivity
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -111,7 +113,9 @@ class MoveActivity : ComponentActivity() {
     private var manualAddress by mutableStateOf(DEFAULT_OWNER_ADDRESS)
     private var apps by mutableStateOf(emptyList<PackageEntity>())
     private val selected = mutableStateListOf<String>()
-    private var keepData by mutableStateOf(true)
+    private var query by mutableStateOf("")
+    private val dataSelected = mutableStateMapOf<String, Boolean>()
+    private var icons by mutableStateOf(emptyMap<String, Bitmap>())
     private var results by mutableStateOf(emptyList<Triple<String, Boolean, String>>())
     private var done by mutableIntStateOf(0)
     private var total by mutableIntStateOf(0)
@@ -215,9 +219,6 @@ class MoveActivity : ComponentActivity() {
                     Button(modifier = Modifier.fillMaxWidth(), onClick = { pickRole(true) }) { Text("我是旧手机（发送）") }
                     Button(modifier = Modifier.fillMaxWidth(), onClick = { pickRole(false) }) { Text("我是新手机（接收）") }
                     OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
-                        startActivity(Intent(this@MoveActivity, SplashActivity::class.java))
-                    }) { Text("高级工具（备份/恢复）") }
-                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
                         startActivity(
                             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
                         )
@@ -257,16 +258,40 @@ class MoveActivity : ComponentActivity() {
                 }
 
                 Phase.Select -> {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("保留应用数据", modifier = Modifier.weight(1f))
-                        Switch(checked = keepData, onCheckedChange = { keepData = it })
+                    val filtered = apps.filter {
+                        query.isBlank() || it.packageInfo.label.contains(query, ignoreCase = true) ||
+                            it.packageName.contains(query, ignoreCase = true)
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { selected.clear(); selected.addAll(apps.map { it.packageName }) }) { Text("全选") }
-                        OutlinedButton(onClick = { selected.clear() }) { Text("清空") }
+                    val filteredSelected = filtered.count { it.packageName in selected }
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("搜索应用名称") },
+                        singleLine = true,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TriStateCheckbox(
+                            state = when {
+                                filtered.isNotEmpty() && filteredSelected == filtered.size -> ToggleableState.On
+                                filteredSelected > 0 -> ToggleableState.Indeterminate
+                                else -> ToggleableState.Off
+                            },
+                            onClick = {
+                                val names = filtered.map { it.packageName }.toSet()
+                                if (filteredSelected == filtered.size) {
+                                    selected.removeAll(names)
+                                } else {
+                                    selected.removeAll(names)
+                                    selected.addAll(filtered.map { it.packageName })
+                                }
+                            },
+                        )
+                        Text("全选", modifier = Modifier.weight(1f))
+                        Text("已选 $filteredSelected / ${filtered.size}")
                     }
                     LazyColumn(Modifier.weight(1f)) {
-                        items(apps) { app ->
+                        items(filtered, key = { it.packageName }) { app ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Checkbox(
                                     checked = app.packageName in selected,
@@ -274,10 +299,22 @@ class MoveActivity : ComponentActivity() {
                                         if (checked) selected.add(app.packageName) else selected.remove(app.packageName)
                                     },
                                 )
-                                Column {
+                                icons[app.packageName]?.let {
+                                    Image(
+                                        bitmap = it.asImageBitmap(),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(40.dp),
+                                    )
+                                } ?: Spacer(Modifier.size(40.dp))
+                                Column(Modifier.weight(1f).padding(horizontal = 8.dp)) {
                                     Text(app.packageInfo.label.ifBlank { app.packageName })
                                     Text("${app.packageName} · ${size(app.storageStatsBytes.toLong())}")
                                 }
+                                Text("数据")
+                                Checkbox(
+                                    checked = dataSelected[app.packageName] ?: true,
+                                    onCheckedChange = { dataSelected[app.packageName] = it },
+                                )
                             }
                         }
                     }
@@ -609,8 +646,16 @@ class MoveActivity : ComponentActivity() {
                 apps = installed
                 selected.clear()
                 selected.addAll(installed.map { it.packageName })
+                dataSelected.clear()
+                installed.forEach { dataSelected[it.packageName] = true }
+                query = ""
+                icons = emptyMap()
                 phase = Phase.Select
                 status = "选择要迁移的应用"
+                lifecycleScope.launch {
+                    val loaded = withContext(Dispatchers.IO) { engine.icons(installed) }
+                    icons = loaded
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -648,7 +693,7 @@ class MoveActivity : ComponentActivity() {
         status = "正在打包并传输…"
         job = lifecycleScope.launch {
             try {
-                session.send(chosen, keepData)
+                session.send(chosen.map { it to (dataSelected[it.packageName] ?: true) })
                 phase = Phase.Result
                 status = "搬家完成"
             } catch (e: CancellationException) {

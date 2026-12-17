@@ -21,6 +21,15 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String[]", "SUPPORTED_LOCALES", generateSupportedLocales())
+
+        resourceConfigurations += listOf("en", "zh-rCN", "zh-rTW")
+    }
+
+    buildTypes {
+        release {
+            // Keep the debug signature so test builds install over earlier ones.
+            signingConfig = signingConfigs.getByName("debug")
+        }
     }
 
     lint {
@@ -126,7 +135,4 @@ dependencies {
 
     // libsu
     implementation(libs.libsu.core)
-
-    // BountyCastle
-    implementation(libs.bountycastle)
 }

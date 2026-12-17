@@ -1,13 +1,7 @@
 package com.xayah.core.network.client
 
 import android.content.Context
-import com.xayah.core.model.CloudType
 import com.xayah.core.model.database.CloudEntity
-import com.xayah.core.model.database.FTPExtra
-import com.xayah.core.model.database.SFTPExtra
-import com.xayah.core.model.database.SMBExtra
-import com.xayah.core.model.database.WebDAVExtra
-import com.xayah.core.network.util.getExtraEntity
 import com.xayah.core.rootservice.parcelables.PathParcelable
 import com.xayah.libpickyou.parcelables.DirChildrenParcelable
 
@@ -31,24 +25,5 @@ interface CloudClient {
     suspend fun setRemote(context: Context, onSet: suspend (remote: String, extra: String) -> Unit)
 }
 
-fun CloudEntity.getCloud() = when (this.type) {
-    CloudType.FTP -> {
-        val extra = getExtraEntity<FTPExtra>()!!
-        FTPClientImpl(this, extra)
-    }
-
-    CloudType.WEBDAV -> {
-        val extra = getExtraEntity<WebDAVExtra>()!!
-        WebDAVClientImpl(this, extra)
-    }
-
-    CloudType.SMB -> {
-        val extra = getExtraEntity<SMBExtra>()!!
-        SMBClientImpl(this, extra)
-    }
-
-    CloudType.SFTP -> {
-        val extra = getExtraEntity<SFTPExtra>()!!
-        SFTPClientImpl(this, extra)
-    }
-}
+/** Cloud backup was removed from this app; the interface stays so the restore engine compiles. */
+fun CloudEntity.getCloud(): CloudClient = throw UnsupportedOperationException("云备份功能已移除")

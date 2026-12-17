@@ -45,7 +45,7 @@ jobs:
         shell: bash
         run: |
           log="$RUNNER_TEMP/gradle.log"
-          args=(--console=plain --max-workers=2 ':app:assembleArm64-v8aFossDebug')
+          args=(--console=plain --max-workers=2 ':app:assembleArm64-v8aFossRelease')
           for attempt in 1 2 3; do
             if bash gradlew "${args[@]}" 2>&1 | tee "$log"; then exit 0; fi
             if grep -Eq '^e: |Compilation error' "$log"; then exit 1; fi
@@ -74,7 +74,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s globstar nullglob
-          apks=(source/app/build/outputs/apk/**/debug/*arm64-v8a-foss-debug.apk)
+          apks=(source/app/build/outputs/apk/**/release/*arm64-v8a-foss-release.apk)
           test "${#apks[@]}" -eq 1
           cp "${apks[0]}" PhoneMove-arm64.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose PhoneMove-arm64.apk

@@ -23,10 +23,15 @@ android {
         buildConfigField("String[]", "SUPPORTED_LOCALES", generateSupportedLocales())
 
         resourceConfigurations += listOf("en", "zh-rCN", "zh-rTW")
+
+        manifestPlaceholders["appLabel"] = "手机搬家"
     }
 
     buildTypes {
         release {
+            // Test builds get their own package so they can sit next to the stable one.
+            applicationIdSuffix = ".beta"
+            manifestPlaceholders["appLabel"] = "手机搬家测试版"
             // Keep the debug signature so test builds install over earlier ones.
             signingConfig = signingConfigs.getByName("debug")
         }

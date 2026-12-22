@@ -89,11 +89,20 @@ internal class MoveEngine @Inject constructor(
     suspend fun icons(list: List<PackageEntity>): Map<String, Bitmap> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val result = LinkedHashMap<String, Bitmap>(list.size)
+        var fromApk = 0
         for (entity in list) {
-            runCatching {
-                result[entity.packageName] = pm.getApplicationIcon(entity.packageName).toBitmap(120, 120)
-            }
+            val direct = runCatching { pm.getApplicationIcon(entity.packageName) }.getOrNull()
+            // Fallback when package visibility hides the app: read the icon straight from its APK.
+            val icon = direct ?: runCatching {
+                val apk = root.getPackageSourceDir(entity.packageName, 0).firstOrNull() ?: return@runCatching null
+                val info = pm.getPackageArchiveInfo(apk, 0)?.applicationInfo ?: return@runCatching null
+                info.sourceDir = apk
+                info.publicSourceDir = apk
+                info.loadIcon(pm)
+            }.onFailure { if (it is CancellationException) throw it }.getOrNull()?.also { fromApk++ }
+            if (icon != null) runCatching { result[entity.packageName] = icon.toBitmap(120, 120) }
         }
+        MoveLog.i("应用图标：成功 ${result.size} / ${list.size}，其中从 APK 读取 $fromApk 个")
         result
     }
 

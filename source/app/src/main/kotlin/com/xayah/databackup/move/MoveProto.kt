@@ -180,6 +180,7 @@ internal object MoveWire {
                     break
                 } catch (e: IOException) {
                     runCatching { socket.close() }
+                    if (attempt == 0 || attempt % 10 == 9) MoveLog.e("通道 $index 连接 $target 第 ${attempt + 1} 次失败：$e")
                     if (++attempt >= 60 || !alive()) throw e
                     Thread.sleep(1000)
                 }
@@ -188,9 +189,11 @@ internal object MoveWire {
             try {
                 DataOutputStream(socket.getOutputStream()).line("PM1 $MOVE_VERSION $token $index")
             } catch (e: Exception) {
+                MoveLog.e("通道 $index 发送标识失败", e)
                 runCatching { socket.close() }
                 throw e
             }
+            if (index == 0 || index == count - 1) MoveLog.i("通道 $index 已连接 ${socket.localAddress?.hostAddress} → $target")
             socket
         }
     }
@@ -201,12 +204,17 @@ internal object MoveWire {
         try {
             // Unbuffered on purpose: the session creates its own buffered stream on the same socket.
             val fields = MoveLine(DataInputStream(socket.getInputStream())).fields()
-            require(fields.size == 4 && fields[0] == "PM1") { "不是手机搬家的连接" }
-            require(fields[1].toInt() == MOVE_VERSION) { "两台手机的搬家组件版本不一致，请安装同一版 APK" }
-            require(fields[2] == token) { "配对码不一致，请重新配对" }
-            val index = fields[3].toInt()
-            require(index in 0 until channels) { "通道编号异常" }
-            return index
+            try {
+                require(fields.size == 4 && fields[0] == "PM1") { "不是手机搬家的连接" }
+                require(fields[1].toInt() == MOVE_VERSION) { "两台手机的搬家组件版本不一致，请安装同一版 APK" }
+                require(fields[2] == token) { "配对码不一致，请重新配对" }
+                val index = fields[3].toInt()
+                require(index in 0 until channels) { "通道编号异常" }
+                return index
+            } catch (e: Exception) {
+                MoveLog.e("来自 ${socket.inetAddress?.hostAddress} 的连接被拒绝：${fields.joinToString(" ").take(80)}", e)
+                throw e
+            }
         } finally {
             socket.soTimeout = 0
         }

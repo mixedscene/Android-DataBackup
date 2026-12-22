@@ -51,9 +51,39 @@ internal class MoveEngine @Inject constructor(
 
     suspend fun installedApps(): List<PackageEntity> {
         appsRepo.fullInitialize { _, _, _ -> }
-        return pkgRepo.queryPackages(OpType.BACKUP, blocked = false)
+        val list = pkgRepo.queryPackages(OpType.BACKUP, blocked = false)
             .filter { it.userId == 0 && !it.isSystemApp && it.packageName != context.packageName }
             .sortedBy { it.packageInfo.label.lowercase() }
+        fillSizes(list)
+        MoveLog.i("旧机应用列表：${list.size} 个，有大小 ${list.count { it.storageStatsBytes > 0 }} 个")
+        return list
+    }
+
+    /**
+     * New entries come out of the initial scan without storage stats (the original app filled them in a
+     * background worker that this build no longer ships), so query them here.
+     */
+    private suspend fun fillSizes(list: List<PackageEntity>) {
+        val user = runCatching { root.getUserHandle(0) }.getOrNull()
+        if (user == null) {
+            MoveLog.e("无法获取用户句柄，应用大小将显示为 0")
+            return
+        }
+        var failed = 0
+        for (entity in list) {
+            if (entity.storageStatsBytes > 0) continue
+            val ok = runCatching {
+                val info = root.getPackageInfoAsUser(entity.packageName, 0, 0) ?: return@runCatching false
+                val stats = root.queryStatsForPackage(info, user) ?: return@runCatching false
+                entity.storageStats.appBytes = stats.appBytes
+                entity.storageStats.cacheBytes = stats.cacheBytes
+                entity.storageStats.dataBytes = stats.dataBytes
+                entity.storageStats.externalCacheBytes = stats.externalCacheBytes
+                true
+            }.onFailure { if (it is CancellationException) throw it }.getOrDefault(false)
+            if (!ok) failed++
+        }
+        if (failed > 0) MoveLog.e("有 $failed 个应用无法读取大小")
     }
 
     suspend fun icons(list: List<PackageEntity>): Map<String, Bitmap> = withContext(Dispatchers.IO) {

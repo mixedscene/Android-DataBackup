@@ -75,6 +75,7 @@ internal class MoveSender(
     suspend fun connect(transport: MoveTransport) = withContext(Dispatchers.IO) {
         try {
             prefs.pin()
+            MoveLog.i("旧机：开始建立 ${channels + 1} 条连接")
             val opened = transport.open(channels + 1)
             sockets = opened
             val controlChannel = MoveChannel(opened[0])
@@ -82,11 +83,14 @@ internal class MoveSender(
             data = opened.drop(1).map { MoveChannel(it) }
             controlChannel.timeout(CONTROL_TIMEOUT)
             controlChannel.send("HELLO $MOVE_VERSION $token $channels")
+            MoveLog.i("旧机：已发送 HELLO，等待新机 READY")
             val hello = controlChannel.line.fields()
+            MoveLog.i("旧机：收到 ${hello.joinToString(" ").take(80)}")
             check(hello.isNotEmpty() && hello[0] == "READY") {
                 "新手机拒绝连接：${decodeText(hello.getOrElse(1) { "" })}"
             }
         } catch (e: Exception) {
+            MoveLog.e("旧机：建立会话失败", e)
             close()
             prefs.restore()
             throw e
@@ -282,7 +286,8 @@ internal class MoveSender(
                 MoveWire.sendRange(channel.out, file, offset, length)
                 servedBytes.addAndGet(length)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (running) MoveLog.e("旧机：数据通道异常退出", e)
         } finally {
             channel.close()
         }
@@ -320,7 +325,9 @@ internal class MoveReceiver(
             var total = 0
             try {
                 prefs.pin()
+                MoveLog.i("新机：等待 ${channels + 1} 条连接")
                 sockets = transport.open(channels + 1)
+                MoveLog.i("新机：已接入 ${sockets.size} 条连接，来自 ${sockets.firstOrNull()?.inetAddress?.hostAddress}")
                 val byIndex = arrayOfNulls<Socket>(channels + 1)
                 for (socket in sockets) {
                     val index = MoveWire.identify(socket, token, channels + 1)
@@ -340,6 +347,7 @@ internal class MoveReceiver(
                 }
                 check(hello[3].toInt() == channels) { "数据通道数量不一致" }
                 control.send("READY")
+                MoveLog.i("新机：握手完成，已回复 READY")
 
                 val start = control.line.fields()
                 check(start.size == 2 && start[0] == "START") { "未收到开始指令" }

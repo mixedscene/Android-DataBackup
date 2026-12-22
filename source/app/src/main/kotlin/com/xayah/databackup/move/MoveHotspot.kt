@@ -139,6 +139,10 @@ internal class MoveHotspot(private val context: Context) {
                 stopRootLocked()
                 stale = ipv4List().toSet()
                 val result = runCatching { BaseUtil.execute(command, log = false) }.getOrNull()
+                MoveLog.i(
+                    "热点尝试 ${command.replace(pass, "***")} → code=${result?.code} " +
+                        result?.outString?.replace('\n', ' ')?.take(160).orEmpty(),
+                )
                 if (shellOk(result) && !closed) {
                     rootOwner = this
                     true
@@ -149,6 +153,7 @@ internal class MoveHotspot(private val context: Context) {
             }
             if (!started) continue
             if (awaitApIpv4(verify, stale) != null && !closed) return label
+            MoveLog.e("热点已启动但 ${verify / 1000}s 内网卡没有 IPv4，换下一个方案")
             ROOT_LOCK.withLock { stopRootLocked() }
         }
         ROOT_LOCK.withLock { stopRootLocked() }

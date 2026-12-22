@@ -43,6 +43,19 @@
 -dontwarn sun.security.x509.X509Key
 
 -keepattributes SourceFile,LineNumberTable        # Keep file names and line numbers.
+# Gson TypeToken subclasses need their generic signatures at runtime.
+-keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
+# Class names stay readable in logs; shrinking still removes unused code.
+-dontobfuscate
+-keep class com.google.gson.** { *; }
+-keep class * extends com.google.gson.reflect.TypeToken
+# libsu starts its root process and services by class name.
+-keep class com.topjohnwu.superuser.** { *; }
+-keep class * extends com.topjohnwu.superuser.ipc.RootService { *; }
+# Room finds the generated database by name.
+-keep class * extends androidx.room.RoomDatabase { *; }
+# zip4j unpacks the bundled tar/zstd tools.
+-keep class net.lingala.zip4j.** { *; }
 -keep public class * extends java.lang.Exception  # Optional: Keep custom exceptions.
 -keep class com.xayah.** { *; }
 -keep class android.** { *; }

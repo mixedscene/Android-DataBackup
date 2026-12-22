@@ -122,10 +122,14 @@ class MoveActivity : ComponentActivity() {
     private var bytes by mutableLongStateOf(0L)
     private var speed by mutableLongStateOf(0L)
     private var crash by mutableStateOf<String?>(null)
+    private var logText by mutableStateOf<String?>(null)
     private var crashHandler: Thread.UncaughtExceptionHandler? = null
 
     private val sink = object : MoveSink {
-        override fun status(text: String) = runOnUiThread { this@MoveActivity.status = text }
+        override fun status(text: String) {
+            MoveLog.i("状态：$text")
+            runOnUiThread { this@MoveActivity.status = text }
+        }
 
         override fun progress(done: Int, total: Int, bytes: Long, speed: Long) = runOnUiThread {
             this@MoveActivity.done = done
@@ -134,8 +138,9 @@ class MoveActivity : ComponentActivity() {
             this@MoveActivity.speed = speed
         }
 
-        override fun result(packageName: String, ok: Boolean, text: String) = runOnUiThread {
-            results = results + Triple(packageName, ok, text)
+        override fun result(packageName: String, ok: Boolean, text: String) {
+            if (ok) MoveLog.i("结果：$packageName 成功 · $text") else MoveLog.e("结果：$packageName 失败 · $text")
+            runOnUiThread { results = results + Triple(packageName, ok, text) }
         }
     }
 
@@ -160,8 +165,10 @@ class MoveActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         crashHandler = previous
+        MoveLog.init(this)
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching {
+                MoveLog.e("崩溃", error)
                 File(getExternalFilesDir(null) ?: filesDir, "phonemove-crash.txt")
                     .writeText("${Date()}\n${Log.getStackTraceString(error)}")
             }
@@ -169,6 +176,10 @@ class MoveActivity : ComponentActivity() {
             else android.os.Process.killProcess(android.os.Process.myPid())
         }
         super.onCreate(savedInstanceState)
+        MoveLog.i(
+            "启动 ${packageName} ${runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()} " +
+                "· Android ${Build.VERSION.RELEASE}/${Build.VERSION.SDK_INT} · ${Build.MANUFACTURER} ${Build.MODEL}",
+        )
         runCatching {
             val file = File(getExternalFilesDir(null) ?: filesDir, "phonemove-crash.txt")
             if (file.isFile) {
@@ -201,8 +212,10 @@ class MoveActivity : ComponentActivity() {
             is SocketTimeoutException -> "等待对方超时，请重新配对"
             is EOFException -> "连接已断开，请重新配对"
             is ConnectException -> "无法连接对方，请确认两台手机靠近并开启 Wi-Fi"
+            is java.net.SocketException -> "连接被对方断开（${error.message}），请查看两台手机的日志"
             else -> error.message ?: "传输中断"
         }
+        MoveLog.e("$side 出错：$reason", error)
         return "$side：$reason（${error.javaClass.simpleName}）"
     }
 
@@ -223,6 +236,9 @@ class MoveActivity : ComponentActivity() {
                             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
                         )
                     }) { Text("打开系统设置") }
+                    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = { logText = MoveLog.read() }) {
+                        Text("查看日志")
+                    }
                 }
 
                 Phase.Pairing -> {
@@ -287,8 +303,20 @@ class MoveActivity : ComponentActivity() {
                                 }
                             },
                         )
-                        Text("全选", modifier = Modifier.weight(1f))
-                        Text("已选 $filteredSelected / ${filtered.size}")
+                        Text("全选（已选 $filteredSelected / ${filtered.size}）", modifier = Modifier.weight(1f))
+                        val dataOn = filtered.count { dataSelected[it.packageName] ?: true }
+                        Text("数据")
+                        TriStateCheckbox(
+                            state = when {
+                                filtered.isNotEmpty() && dataOn == filtered.size -> ToggleableState.On
+                                dataOn > 0 -> ToggleableState.Indeterminate
+                                else -> ToggleableState.Off
+                            },
+                            onClick = {
+                                val target = dataOn != filtered.size
+                                filtered.forEach { dataSelected[it.packageName] = target }
+                            },
+                        )
                     }
                     LazyColumn(Modifier.weight(1f)) {
                         items(filtered, key = { it.packageName }) { app ->
@@ -376,6 +404,34 @@ class MoveActivity : ComponentActivity() {
                 confirmButton = { TextButton(onClick = { crash = null }) { Text("关闭") } },
             )
         }
+        logText?.let { text ->
+            AlertDialog(
+                onDismissRequest = { logText = null },
+                title = { Text("运行日志") },
+                text = {
+                    Text(
+                        text.ifBlank { "暂无日志" } + "\n\n文件：${MoveLog.path()}",
+                        Modifier.verticalScroll(rememberScrollState()),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                },
+                confirmButton = { TextButton(onClick = { copyLog(text) }) { Text("复制") } },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = { MoveLog.clear(); logText = "" }) { Text("清空") }
+                        TextButton(onClick = { logText = null }) { Text("关闭") }
+                    }
+                },
+            )
+        }
+    }
+
+    private fun copyLog(text: String) {
+        val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+        runCatching {
+            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("PhoneMove 日志", text.takeLast(100_000)))
+            status = "日志已复制"
+        }.onFailure { status = "复制失败：${it.message}" }
     }
 
     private fun openWifiSettings() {
@@ -435,6 +491,7 @@ class MoveActivity : ComponentActivity() {
         hotspot = hs
         val (ssid, pass) = MoveHotspot.credentials()
         val label = withContext(Dispatchers.IO) { hs.start(ssid, pass) }
+        MoveLog.i("新机热点结果：${label ?: "全部方案失败，改用 Wi-Fi 直连"} · 地址 ${hs.addr.ifEmpty { "-" }}")
         if (label == null || hotspot !== hs || !currentCoroutineContext().isActive) {
             runCatching { hs.close() }
             if (hotspot === hs) hotspot = null
@@ -442,6 +499,7 @@ class MoveActivity : ComponentActivity() {
         }
         token = (100000 + Random.nextInt(900000)).toString()
         val wired = MoveInvite(hs.ssid.ifEmpty { ssid }, hs.pass.ifEmpty { pass }, hs.addr, token, "hotspot")
+        MoveLog.i("新机二维码：热点 ${wired.ssid} · 地址 ${wired.mac} · 配对码 $token")
         invite = wired
         qr = qrBitmap(wired.encode())
         status = "$label 已开启，请用旧手机扫码"
@@ -523,8 +581,11 @@ class MoveActivity : ComponentActivity() {
             ensureTools()
             val hs = MoveHotspot(this@MoveActivity)
             hotspot = hs
-            runCatching { hs.connect(wired.ssid, wired.passphrase) }
+            MoveLog.i("旧机扫码：热点 ${wired.ssid} · 新机地址 ${wired.mac.ifEmpty { "-" }} · 配对码 ${wired.token}")
+            val joined = runCatching { hs.connect(wired.ssid, wired.passphrase) }.getOrDefault(false)
+            MoveLog.i("旧机连接热点命令：${if (joined) "成功" else "失败"}")
             val address = awaitHotspotAddress(hs, wired)
+            MoveLog.i("旧机获取新机地址：${address?.hostAddress ?: "超时未获取"}")
             if (!isActive) return@launch
             if (address != null) {
                 pendingHotspot = null
@@ -705,6 +766,7 @@ class MoveActivity : ComponentActivity() {
     }
 
     private fun reset(message: String, blocking: Boolean = false) {
+        if (message.isNotEmpty()) MoveLog.i("回到首页：$message")
         manualOpen = false
         stopSession(blocking)
         phase = Phase.Role
